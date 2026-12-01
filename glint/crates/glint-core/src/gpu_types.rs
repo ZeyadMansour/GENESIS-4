@@ -209,6 +209,14 @@ pub struct GpuMaterial {
     pub mr_tex: i32,
     /// Tangent-space normal-map layer, or -1 for none (linear array).
     pub normal_tex: i32,
+    /// Emissive-texture layer, or -1 for none (sRGB array; multiplies `emission`).
+    pub emissive_tex: i32,
+    /// Padding.
+    pub _p0: u32,
+    /// Padding.
+    pub _p1: u32,
+    /// Padding.
+    pub _p2: u32,
 }
 
 /// Per-vertex attributes of a triangle corner, 3 per triangle in triangle order.
@@ -254,7 +262,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuSphere>(), 32);
-        assert_eq!(std::mem::size_of::<GpuMaterial>(), 48);
+        assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
         assert_eq!(std::mem::size_of::<VertexAttr>(), 32);
         assert_eq!(std::mem::size_of::<GpuEmitter>(), 16);
     }

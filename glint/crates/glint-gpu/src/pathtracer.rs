@@ -29,6 +29,8 @@ pub struct PathTracerOptions {
     pub rr_start_bounce: u32,
     /// Traverse the BVH (otherwise brute-force every triangle; for validation).
     pub use_bvh: bool,
+    /// Generate mip chains for material textures and sample them (trilinear).
+    pub mipmaps: bool,
     /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
     /// Off gives the M1 BSDF-only estimator (for variance comparisons).
     pub use_nee: bool,
@@ -45,6 +47,7 @@ impl Default for PathTracerOptions {
             rr_start_bounce: DEFAULT_RR_START_BOUNCE,
             use_bvh: true,
             use_nee: true,
+            mipmaps: true,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
         }
@@ -105,14 +108,16 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// Upload `layers` square RGBA8 layers of `TEXTURE_SIZE_PX` (concatenated in
-/// `pixels`) into a 2-D array texture and return a view. With no layers a 1×1
-/// placeholder is bound; the shader never samples it (its layer index is -1).
+/// `pixels`) into a 2-D array texture, with a full mip chain when `mips` is set,
+/// and return a view. With no layers a 1×1 placeholder is bound; the shader never
+/// samples it (its layer index is -1).
 fn texture_array(
     ctx: &GpuContext,
     label: &str,
     format: wgpu::TextureFormat,
     layers: u32,
     pixels: &[u8],
+    mips: bool,
 ) -> wgpu::TextureView {
     let size = if layers == 0 {
         1
@@ -120,6 +125,11 @@ fn texture_array(
         glint_core::settings::TEXTURE_SIZE_PX
     };
     let depth = layers.max(1);
+    let levels = if mips && layers > 0 {
+        glint_core::texture::mip_levels(size)
+    } else {
+        1
+    };
     let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -127,7 +137,7 @@ fn texture_array(
             height: size,
             depth_or_array_layers: depth,
         },
-        mip_level_count: 1,
+        mip_level_count: levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -137,29 +147,36 @@ fn texture_array(
     if layers > 0 {
         let layer_bytes = (size * size * 4) as usize;
         for (i, px) in pixels.chunks_exact(layer_bytes).enumerate() {
-            ctx.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: i as u32,
+            for (level, data) in glint_core::texture::mip_chain(px, size)
+                .iter()
+                .enumerate()
+                .take(levels as usize)
+            {
+                let s = (size >> level).max(1);
+                ctx.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: i as u32,
+                        },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                px,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(size * 4),
-                    rows_per_image: Some(size),
-                },
-                wgpu::Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(s * 4),
+                        rows_per_image: Some(s),
+                    },
+                    wgpu::Extent3d {
+                        width: s,
+                        height: s,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
     }
     tex.create_view(&wgpu::TextureViewDescriptor {
@@ -224,6 +241,7 @@ impl PathTracer {
             wgpu::TextureFormat::Rgba8UnormSrgb,
             gpu.base_layers,
             &gpu.base_pixels,
+            opts.mipmaps,
         );
         let mr_tex = texture_array(
             ctx,
@@ -231,6 +249,7 @@ impl PathTracer {
             wgpu::TextureFormat::Rgba8Unorm,
             gpu.mr_layers,
             &gpu.mr_pixels,
+            opts.mipmaps,
         );
         let normal_tex = texture_array(
             ctx,
@@ -238,6 +257,7 @@ impl PathTracer {
             wgpu::TextureFormat::Rgba8Unorm,
             gpu.normal_layers,
             &gpu.normal_pixels,
+            opts.mipmaps,
         );
         // Multiple-scattering compensation tables (glint-core/src/ms.rs).
         let ms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -245,12 +265,21 @@ impl PathTracer {
             contents: bytemuck::cast_slice(&glint_core::ms::table().to_vec4()),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+        let emissive_tex = texture_array(
+            ctx,
+            "emissive-textures",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            gpu.emissive_layers,
+            &gpu.emissive_pixels,
+            opts.mipmaps,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material-sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let accum = device.create_buffer(&wgpu::BufferDescriptor {
@@ -321,6 +350,7 @@ impl PathTracer {
                 texture_entry(9),
                 texture_entry(10),
                 texture_entry(12),
+                texture_entry(14),
                 bgl_entry(13, wgpu::BufferBindingType::Uniform, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 11,
@@ -396,6 +426,10 @@ impl PathTracer {
                 wgpu::BindGroupEntry {
                     binding: 12,
                     resource: wgpu::BindingResource::TextureView(&normal_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(&emissive_tex),
                 },
                 wgpu::BindGroupEntry {
                     binding: 13,

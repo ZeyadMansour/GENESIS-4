@@ -27,13 +27,14 @@ fn damaged_helmet_loads_with_expected_geometry() {
     assert_eq!(n, 15_452, "triangle count");
     // Metallic-roughness factors are read (the helmet is a metal).
     assert!(g.scene.materials.iter().any(|m| m.metallic > 0.5));
-    // Its emissive factor is texture-masked, so it must not light the surface.
+    // Its emissive factor is multiplied by an emissive texture, which is now sampled.
     assert!(
         g.scene
             .materials
             .iter()
-            .all(|m| m.emission.iter().all(|&e| e == 0.0))
+            .any(|m| m.emissive_tex.is_some() && m.emission.iter().any(|&e| e > 0.0))
     );
+    assert!(!g.scene.emissive_textures.is_empty());
     for c in 0..3 {
         assert!(g.bounds_min[c].is_finite() && g.bounds_max[c] > g.bounds_min[c]);
     }
@@ -45,6 +46,11 @@ fn framed_helmet_has_a_single_overhead_emitter() {
     let mut g = glint_io::gltf::load(&path).unwrap();
     g.frame(4.0, 0.05);
     let gpu = g.scene.to_gpu();
-    assert_eq!(gpu.emitters.len(), 2, "one quad = two emissive triangles");
+    // The overhead quad (two triangles) plus the helmet's emissive panels.
+    assert!(
+        gpu.emitters.len() >= 2 + 1000,
+        "emitters {}",
+        gpu.emitters.len()
+    );
     assert!(gpu.light_area > 0.0);
 }

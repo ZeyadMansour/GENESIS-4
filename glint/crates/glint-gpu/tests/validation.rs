@@ -405,3 +405,187 @@ fn textured_quad_samples_base_colour_texture() {
         "{c:?}"
     );
 }
+
+/// Direct lighting from a small square emitter onto a diffuse plane, against the
+/// closed form. For a point under the centre of a square light of half-width `a`
+/// at height `h` (radiance `L`), the irradiance is `E = L·h²·∫ dA / r⁴`, and a
+/// Lambertian plane of albedo ρ shows `ρ/π · E`. The light is small relative to
+/// the plane, so BSDF sampling rarely finds it: this is the scene where a broken
+/// MIS weight shows up (see docs/validation.md).
+#[test]
+fn direct_lighting_from_small_square_light_matches_closed_form() {
+    let Some(ctx) = ctx() else { return };
+    let (albedo, radiance, a, h) = (0.5f32, 2.0f32, 1.0f64, 1.0f64);
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.5, 0.0],
+        target: [0.0; 3],
+        up: [0.0, 0.0, -1.0],
+        vfov_deg: 1.0,
+    });
+    let plane = scene.add_material([albedo; 3], [0.0; 3]);
+    let light = scene.add_material([0.0; 3], [radiance; 3]);
+    let p = 4.0;
+    scene.add_quad(
+        [-p, 0.0, -p],
+        [-p, 0.0, p],
+        [p, 0.0, p],
+        [p, 0.0, -p],
+        plane,
+    );
+    let (ha, hf) = (a as f32, h as f32);
+    scene.add_quad_facing(
+        [[-ha, hf, -ha], [ha, hf, -ha], [ha, hf, ha], [-ha, hf, ha]],
+        [0.0; 3],
+        light,
+    );
+    // Closed form by midpoint quadrature over the emitter.
+    let n = 1500;
+    let mut integral = 0.0f64;
+    for i in 0..n {
+        for j in 0..n {
+            let x = -a + 2.0 * a * (i as f64 + 0.5) / n as f64;
+            let z = -a + 2.0 * a * (j as f64 + 0.5) / n as f64;
+            let r2 = x * x + z * z + h * h;
+            integral += 1.0 / (r2 * r2);
+        }
+    }
+    let da = (2.0 * a / n as f64).powi(2);
+    let e = radiance as f64 * h * h * integral * da;
+    let expected = albedo as f64 / std::f64::consts::PI * e;
+
+    let opts = PathTracerOptions {
+        max_bounces: 1,
+        ..Default::default()
+    };
+    let img = render(&ctx, &scene, (4, 4, 3), 1024, opts);
+    let mean = metrics::mean_rgb(&img)[0];
+    eprintln!("direct radiance: rendered {mean:.5}, closed form {expected:.5}");
+    assert!(
+        (mean - expected).abs() < 0.02 * expected,
+        "rendered {mean}, closed form {expected}"
+    );
+}
+
+/// Emissive texture path: a quad whose emissive texture is solid (0.5, 0, 0) and
+/// whose factor is 1, seen directly, must read exactly that radiance.
+#[test]
+fn emissive_texture_multiplies_emission() {
+    let Some(ctx) = ctx() else { return };
+    let size = glint_core::settings::TEXTURE_SIZE_PX as usize;
+    let tex: Vec<u8> = (0..size * size).flat_map(|_| [128u8, 0, 0, 255]).collect();
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 3.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let m = scene.add_material([0.0; 3], [1.0, 1.0, 1.0]);
+    scene.materials[m as usize].emissive_tex = Some(0);
+    scene.emissive_textures.push(tex);
+    let v = [
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    scene.triangles.push(glint_core::Triangle {
+        v: [v[0], v[1], v[2]],
+        material: m,
+        n: None,
+        uv: Some([uv[0], uv[1], uv[2]]),
+    });
+    scene.triangles.push(glint_core::Triangle {
+        v: [v[0], v[2], v[3]],
+        material: m,
+        n: None,
+        uv: Some([uv[0], uv[2], uv[3]]),
+    });
+    let img = render(&ctx, &scene, (16, 16, 4), 4, Default::default());
+    let c = px(&img, 16, 8, 8);
+    // sRGB texel 128 decodes to ≈ 0.2158 in linear light.
+    let want = 0.2158f32;
+    assert!((c[0] - want).abs() < 2e-3 && c[1].abs() < 1e-3, "{c:?}");
+}
+
+/// Mip maps remove aliasing: a fine checkerboard viewed at about 64 texels per
+/// pixel is nearly uniform with mips, and noisy (0/1 per pixel) without them.
+/// One sample per pixel is used, since supersampling would average the aliasing away.
+#[test]
+fn mip_maps_suppress_checkerboard_aliasing() {
+    let Some(ctx) = ctx() else { return };
+    let size = glint_core::settings::TEXTURE_SIZE_PX as usize;
+    let checker: Vec<u8> = (0..size * size)
+        .flat_map(|i| {
+            let (x, y) = (i % size, i / size);
+            let v = if (x / 8 + y / 8) % 2 == 0 { 255u8 } else { 0 };
+            [v, v, v, 255]
+        })
+        .collect();
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 1.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 90.0,
+    });
+    let m = scene.add_material([1.0; 3], [0.0; 3]);
+    scene.materials[m as usize].base_tex = Some(0);
+    scene.base_textures.push(checker);
+    scene.environment = [1.0; 3];
+    let v = [
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    scene.triangles.push(glint_core::Triangle {
+        v: [v[0], v[1], v[2]],
+        material: m,
+        n: None,
+        uv: Some([uv[0], uv[1], uv[2]]),
+    });
+    scene.triangles.push(glint_core::Triangle {
+        v: [v[0], v[2], v[3]],
+        material: m,
+        n: None,
+        uv: Some([uv[0], uv[2], uv[3]]),
+    });
+    let std_of = |img: &[f32]| {
+        let vals: Vec<f64> = img.chunks_exact(3).map(|p| p[0] as f64).collect();
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64).sqrt()
+    };
+    let mips = render(
+        &ctx,
+        &scene,
+        (16, 16, 6),
+        1,
+        PathTracerOptions {
+            max_bounces: 1,
+            mipmaps: true,
+            ..Default::default()
+        },
+    );
+    let flat = render(
+        &ctx,
+        &scene,
+        (16, 16, 6),
+        1,
+        PathTracerOptions {
+            max_bounces: 1,
+            mipmaps: false,
+            ..Default::default()
+        },
+    );
+    let (s_mip, s_flat) = (std_of(&mips), std_of(&flat));
+    eprintln!("pixel std: mips {s_mip:.4}, no mips {s_flat:.4}");
+    assert!(
+        s_mip < 0.05,
+        "with mips the checker should average out: std {s_mip}"
+    );
+    assert!(
+        s_flat > 0.25,
+        "without mips the checker must alias: std {s_flat}"
+    );
+}

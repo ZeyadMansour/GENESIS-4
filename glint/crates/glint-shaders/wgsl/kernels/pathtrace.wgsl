@@ -112,7 +112,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let p = org + dir * hit.t;
         let ng = hit_normal(hit, p);
-        let mat = material_at(hit, p);
+        let lod = texture_lod(hit, p, ng, dir);
+        let mat = material_at(hit, p, lod);
         let front = dot(ng, dir) < 0.0;
 
         // Emission, from the front side only.
@@ -132,7 +133,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Shading frame facing the incoming ray; interpolated normals when present.
-        let ns = normal_mapped(hit, p, shading_normal(hit, p, ng), mat);
+        let ns = normal_mapped(hit, p, shading_normal(hit, p, ng), mat, lod);
         let n = select(-ns, ns, front);
         let t = tangent_of(n);
         let b = cross(n, t);
@@ -157,7 +158,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (cos_l > 0.0 && cos_s > 0.0 && dist > RAY_EPS) {
                 let sh = intersect_scene(p + n * RAY_EPS, wi_w, dist * (1.0 - SHADOW_EPS));
                 if (sh.kind == KIND_MISS) {
-                    let le = materials[tri.material].emission;
+                    let le = emission_at_bary(emitters[ei].tri, vec3<f32>(1.0 - s, s * (1.0 - r2), s * r2), tri.material);
                     let wi = vec3<f32>(dot(wi_w, t), dot(wi_w, b), dot(wi_w, n));
                     let f = bsdf_eval(mat, wo, wi);
                     let p_light = dist2 / (cos_l * params.light_area);

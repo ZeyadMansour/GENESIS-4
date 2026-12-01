@@ -15,6 +15,8 @@
 const T_MIN: f32 = 1e-5;
 const T_MAX: f32 = 1e30;
 const TRACE_STACK_SIZE: u32 = 64u;
+// Must equal glint_core::settings::TEXTURE_SIZE_PX (checked by a test in glint-shaders).
+const TEXTURE_SIZE: u32 = 1024u;
 const KIND_MISS: u32 = 0u;
 const KIND_TRIANGLE: u32 = 1u;
 const KIND_SPHERE: u32 = 2u;
@@ -66,6 +68,10 @@ struct GpuMaterial {
     base_tex: i32,
     mr_tex: i32,
     normal_tex: i32,
+    emissive_tex: i32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 // Per-corner vertex attributes (3 per triangle); CPU twin glint_core::gpu_types::VertexAttr (32 bytes).
@@ -111,6 +117,7 @@ const FLAG_NEE: u32 = 2u;
 @group(0) @binding(10) var mr_tex: texture_2d_array<f32>;
 @group(0) @binding(11) var tex_sampler: sampler;
 @group(0) @binding(12) var normal_tex: texture_2d_array<f32>;
+@group(0) @binding(14) var emissive_tex: texture_2d_array<f32>;
 // Multiple-scattering tables (glint-core/src/ms.rs), 1056 floats in vec4 entries.
 @group(0) @binding(13) var<uniform> ms_table: array<vec4<f32>, 264>;
 
@@ -309,27 +316,72 @@ fn surface_uv(hit: Hit, p: vec3<f32>) -> vec2<f32> {
 
 // Material with its textures applied: base colour multiplies the factor;
 // metallic-roughness: G = roughness, B = metallic (both multiply the factors).
-fn material_at(hit: Hit, p: vec3<f32>) -> GpuMaterial {
+// Mip level for a hit: texels per world unit (from the triangle's UV and world areas)
+// times the pixel footprint at the hit distance. Compute shaders have no screen
+// derivatives, so this stands in for them. Emission never uses it (see material_at).
+fn texture_lod(hit: Hit, p: vec3<f32>, ng: vec3<f32>, dir: vec3<f32>) -> f32 {
+    if (hit.kind != KIND_TRIANGLE) {
+        return 0.0;
+    }
+    let tri = triangles[hit.index];
+    let a0 = vattr[3u * hit.index];
+    let a1 = vattr[3u * hit.index + 1u];
+    let a2 = vattr[3u * hit.index + 2u];
+    let uv0 = vec2<f32>(a0.u, a0.v.x);
+    let duv1 = vec2<f32>(a1.u, a1.v.x) - uv0;
+    let duv2 = vec2<f32>(a2.u, a2.v.x) - uv0;
+    let uv_area = 0.5 * abs(duv1.x * duv2.y - duv2.x * duv1.y);
+    let world_area = 0.5 * length(cross(tri.e1, tri.e2));
+    if (uv_area <= 0.0 || world_area <= 0.0) {
+        return 0.0;
+    }
+    let t = f32(TEXTURE_SIZE);
+    let density = sqrt(uv_area * t * t / world_area);
+    let pixel_angle = 2.0 * camera.tan_half_fov / f32(params.height);
+    let footprint = hit.t * pixel_angle / max(abs(dot(ng, dir)), 0.2);
+    return max(log2(max(density * footprint, 1.0)), 0.0);
+}
+
+fn material_at(hit: Hit, p: vec3<f32>, lod: f32) -> GpuMaterial {
     var m = materials[hit.material];
     if (hit.kind != KIND_TRIANGLE) {
         return m;
     }
     let uv = surface_uv(hit, p);
     if (m.base_tex >= 0) {
-        m.albedo = m.albedo * textureSampleLevel(base_tex, tex_sampler, uv, m.base_tex, 0.0).rgb;
+        m.albedo = m.albedo * textureSampleLevel(base_tex, tex_sampler, uv, m.base_tex, lod).rgb;
     }
     if (m.mr_tex >= 0) {
-        let mr = textureSampleLevel(mr_tex, tex_sampler, uv, m.mr_tex, 0.0);
+        let mr = textureSampleLevel(mr_tex, tex_sampler, uv, m.mr_tex, lod);
         m.roughness = m.roughness * mr.g;
         m.metallic = m.metallic * mr.b;
     }
+    // Emission is always read at full resolution, so that NEE and BSDF hits on the
+    // same emitter see the same radiance (an unbiased MIS estimator needs that).
+    if (m.emissive_tex >= 0) {
+        m.emission = m.emission * textureSampleLevel(emissive_tex, tex_sampler, uv, m.emissive_tex, 0.0).rgb;
+    }
     return m;
+}
+
+// Emitted radiance at barycentric point w (weights of triangle `index`'s corners):
+// the material emission, multiplied by the emissive texture at the interpolated uv.
+fn emission_at_bary(index: u32, w: vec3<f32>, material: u32) -> vec3<f32> {
+    var m = materials[material];
+    if (m.emissive_tex >= 0) {
+        let a0 = vattr[3u * index];
+        let a1 = vattr[3u * index + 1u];
+        let a2 = vattr[3u * index + 2u];
+        let uv = w.x * vec2<f32>(a0.u, a0.v.x) + w.y * vec2<f32>(a1.u, a1.v.x) + w.z * vec2<f32>(a2.u, a2.v.x);
+        m.emission = m.emission * textureSampleLevel(emissive_tex, tex_sampler, uv, m.emissive_tex, 0.0).rgb;
+    }
+    return m.emission;
 }
 
 // Tangent-space normal mapping (glTF convention: +y is "up" in the map, tangent
 // from the UV gradient of the triangle). `ns` is the interpolated shading normal.
 // Tangent frame is per triangle (flat); normal maps are applied only to triangles.
-fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial) -> vec3<f32> {
+fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial, lod: f32) -> vec3<f32> {
     if (mat.normal_tex < 0 || hit.kind != KIND_TRIANGLE) {
         return ns;
     }
@@ -350,7 +402,7 @@ fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial) -> vec
     t = normalize(t - ns * dot(ns, t));
     b = normalize(b - ns * dot(ns, b) - t * dot(t, b));
     let uv = surface_uv(hit, p);
-    let c = textureSampleLevel(normal_tex, tex_sampler, uv, mat.normal_tex, 0.0).rgb * 2.0 - 1.0;
+    let c = textureSampleLevel(normal_tex, tex_sampler, uv, mat.normal_tex, lod).rgb * 2.0 - 1.0;
     return normalize(t * c.x + b * c.y + ns * c.z);
 }
 

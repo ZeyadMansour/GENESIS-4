@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod ms;
 pub mod scene;
 pub mod settings;
+pub mod texture;
 
 pub use gpu_types::{
     CameraUniforms, FrameUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuSphere, GpuTriangle,

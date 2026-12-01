@@ -81,7 +81,7 @@ impl MsTable {
     /// Flatten to `vec4` entries for the GPU uniform (E table, then Ē, padded).
     pub fn to_vec4(&self) -> Vec<[f32; 4]> {
         let mut flat: Vec<f32> = self.e.iter().chain(self.eavg.iter()).copied().collect();
-        while flat.len() % 4 != 0 {
+        while !flat.len().is_multiple_of(4) {
             flat.push(0.0);
         }
         flat.chunks_exact(4)

@@ -30,6 +30,7 @@ enum TexKind {
     Base,
     MetallicRoughness,
     Normal,
+    Emissive,
 }
 
 /// Loaded scene plus its world-space bounds.
@@ -139,6 +140,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                 TexKind::Base => &mut scene.base_textures,
                 TexKind::MetallicRoughness => &mut scene.mr_textures,
                 TexKind::Normal => &mut scene.normal_textures,
+                TexKind::Emissive => &mut scene.emissive_textures,
             };
             list.push(px);
             Some((list.len() - 1) as u32)
@@ -201,23 +203,20 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                     let normal_tex = m.normal_texture().and_then(|t| {
                         texture_for(&mut scene, t.texture().source().index(), TexKind::Normal)
                     });
+                    let emissive_tex = m.emissive_texture().and_then(|t| {
+                        texture_for(&mut scene, t.texture().source().index(), TexKind::Emissive)
+                    });
                     let id = scene.materials.len() as u32;
                     scene.materials.push(glint_core::Material {
                         albedo: [bc[0], bc[1], bc[2]],
-                        // An emissive texture masks where light is emitted. Emissive
-                        // textures are not sampled yet, so the factor is dropped rather
-                        // than lighting the whole surface.
-                        emission: if m.emissive_texture().is_some() {
-                            [0.0; 3]
-                        } else {
-                            m.emissive_factor()
-                        },
+                        emission: m.emissive_factor(),
                         metallic: pbr.metallic_factor(),
                         roughness: pbr.roughness_factor(),
                         specular: 0.5,
                         base_tex,
                         mr_tex,
                         normal_tex,
+                        emissive_tex,
                     });
                     material_ids.insert(key, id);
                     id

@@ -34,6 +34,8 @@ pub struct Material {
     pub mr_tex: Option<u32>,
     /// Index into [`Scene::normal_textures`] (tangent-space normal map), if any.
     pub normal_tex: Option<u32>,
+    /// Index into [`Scene::emissive_textures`] (sRGB), if any; multiplies `emission`.
+    pub emissive_tex: Option<u32>,
 }
 
 impl Material {
@@ -48,6 +50,7 @@ impl Material {
             base_tex: None,
             mr_tex: None,
             normal_tex: None,
+            emissive_tex: None,
         }
     }
 }
@@ -127,6 +130,8 @@ pub struct Scene {
     pub mr_textures: Vec<Vec<u8>>,
     /// Tangent-space normal maps (linear), each `TEXTURE_SIZE_PX` square, RGBA8.
     pub normal_textures: Vec<Vec<u8>>,
+    /// Emissive textures (sRGB), each `TEXTURE_SIZE_PX` square, RGBA8.
+    pub emissive_textures: Vec<Vec<u8>>,
 }
 
 /// Flattened, GPU-ready scene data.
@@ -158,6 +163,10 @@ pub struct GpuScene {
     pub normal_pixels: Vec<u8>,
     /// Number of normal-map layers.
     pub normal_layers: u32,
+    /// Emissive-texture layers, concatenated RGBA8 (may be empty).
+    pub emissive_pixels: Vec<u8>,
+    /// Number of emissive-texture layers.
+    pub emissive_layers: u32,
 }
 
 impl Scene {
@@ -172,6 +181,7 @@ impl Scene {
             base_textures: Vec::new(),
             mr_textures: Vec::new(),
             normal_textures: Vec::new(),
+            emissive_textures: Vec::new(),
         }
     }
 
@@ -198,6 +208,7 @@ impl Scene {
             base_tex: None,
             mr_tex: None,
             normal_tex: None,
+            emissive_tex: None,
         });
         (self.materials.len() - 1) as u32
     }
@@ -457,11 +468,9 @@ impl Scene {
         let mut emitters = Vec::new();
         let mut cdf = 0.0f32;
         for (i, t) in triangles.iter().enumerate() {
-            if self.materials[t.material as usize]
-                .emission
-                .iter()
-                .any(|&e| e > 0.0)
-            {
+            let mat = &self.materials[t.material as usize];
+            let emissive = mat.emission.iter().any(|&e| e > 0.0) || mat.emissive_tex.is_some();
+            if emissive {
                 let (e1, e2) = (t.e1, t.e2);
                 let area = 0.5 * length(cross(e1, e2));
                 cdf += area;
@@ -518,6 +527,10 @@ impl Scene {
                     base_tex: m.base_tex.map_or(-1, |i| i as i32),
                     mr_tex: m.mr_tex.map_or(-1, |i| i as i32),
                     normal_tex: m.normal_tex.map_or(-1, |i| i as i32),
+                    emissive_tex: m.emissive_tex.map_or(-1, |i| i as i32),
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
                 })
                 .collect(),
             vertex_attrs,
@@ -527,6 +540,8 @@ impl Scene {
             mr_pixels: self.mr_textures.concat(),
             normal_layers: self.normal_textures.len() as u32,
             normal_pixels: self.normal_textures.concat(),
+            emissive_layers: self.emissive_textures.len() as u32,
+            emissive_pixels: self.emissive_textures.concat(),
         }
     }
 

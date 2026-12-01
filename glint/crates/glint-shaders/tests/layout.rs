@@ -121,6 +121,10 @@ fn shared_structs() -> Vec<Shared> {
                 offset_of!(GpuMaterial, base_tex),
                 offset_of!(GpuMaterial, mr_tex),
                 offset_of!(GpuMaterial, normal_tex),
+                offset_of!(GpuMaterial, emissive_tex),
+                offset_of!(GpuMaterial, _p0),
+                offset_of!(GpuMaterial, _p1),
+                offset_of!(GpuMaterial, _p2),
             ],
         },
         Shared {
@@ -177,4 +181,15 @@ fn rust_and_wgsl_layouts_match() {
         let wgsl: Vec<usize> = members.iter().map(|m| m.offset as usize).collect();
         assert_eq!(wgsl, s.offsets, "{}: member offsets mismatch", s.name);
     }
+}
+
+/// The WGSL texture size must match the Rust constant used for uploads.
+#[test]
+fn wgsl_texture_size_matches_rust() {
+    let src = glint_shaders::raw("common/trace.wgsl").unwrap();
+    let want = format!(
+        "const TEXTURE_SIZE: u32 = {}u;",
+        glint_core::settings::TEXTURE_SIZE_PX
+    );
+    assert!(src.contains(&want), "trace.wgsl must declare `{want}`");
 }
