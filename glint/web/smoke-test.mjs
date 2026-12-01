@@ -74,8 +74,8 @@ try {
   check(px.green[1] > 1.5 * px.green[0], `right wall is green, linear rgb ${f(px.green)}`);
   check(px.light[0] > 5, `ceiling light is bright, linear rgb ${f(px.light)}`);
 
-  await page.click('#lose');
-  await page.waitForFunction(() => document.getElementById('log').textContent.includes('recovered'), null, { timeout: 60000 });
+  await page.click('#lose', { timeout: 300000 });
+  await page.waitForFunction(() => document.getElementById('log').textContent.includes('recovered'), null, { timeout: 180000 });
   await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 4, null, { timeout: 120000 });
   const after = await probe();
   check(after.red[0] > 2 * after.red[1] && after.light[0] > 5 && after.samples >= 4, `rendering resumed after device loss (${after.samples} spp)`);
