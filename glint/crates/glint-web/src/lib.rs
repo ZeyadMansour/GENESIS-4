@@ -34,12 +34,22 @@ mod web {
         JsError::new(&e.to_string())
     }
 
-    /// Full-quality options, or the two-bounce preview when `preview` is set.
+    /// Tile edge used by the browser build. Each tile is one GPU submission, so
+    /// larger tiles mean fewer submissions and less overhead on phones. The image
+    /// is identical at any tile size (verified bit-exact on Cornell).
+    const BROWSER_TILE_PX: u32 = 512;
+
+    /// Full-quality options, or the two-bounce preview when `preview` is set,
+    /// with the browser tile size.
     fn preview_options(preview: bool) -> PathTracerOptions {
-        if preview {
+        let base = if preview {
             PathTracerOptions::preview()
         } else {
             PathTracerOptions::default()
+        };
+        PathTracerOptions {
+            tile_size: BROWSER_TILE_PX,
+            ..base
         }
     }
 
@@ -129,7 +139,7 @@ mod web {
                 }
             };
             let base = PathTracerOptions {
-                tile_size: if tile == 0 { base.tile_size } else { tile },
+                tile_size: if tile == 0 { BROWSER_TILE_PX } else { tile },
                 ..base
             };
             let mut g = load_gltf(&json, names, lengths, data)?;
