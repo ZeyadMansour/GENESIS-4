@@ -1,12 +1,14 @@
 [package]
 name = "glint-io"
-description = "Glint: glTF/HDRI import and PNG/EXR export."
+description = "Glint: glTF/HDRI import and PNG/PFM/EXR export."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+glint-core.workspace = true
+gltf = "1.4.1"
 thiserror.workspace = true
 image.workspace = true
 

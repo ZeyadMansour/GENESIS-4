@@ -36,9 +36,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Tests (GPU tests required on lavapipe)
+      - name: Fetch glTF sample assets
+        run: glint/tests/scripts/fetch_assets.sh
+      - name: Tests (GPU and asset tests required)
         env:
           GLINT_REQUIRE_GPU: "1"
+          GLINT_REQUIRE_ASSETS: "1"
           WGPU_BACKEND: vulkan
         run: cargo test --workspace --locked
       - name: License audit
@@ -52,6 +55,7 @@ jobs:
           mkdir -p out && cargo run --release --locked -p glint-cli -- hello --out out/hello.png
           cargo run --release --locked -p glint-cli -- render --scene cornell --width 128 --height 128 --spp 256 --out out/cornell.png --pfm out/cornell.pfm
           cargo run --release --locked -p glint-cli -- compare out/cornell.pfm tests/golden/cornell_128_mitsuba_32768spp.pfm
+          cargo run --release --locked -p glint-cli -- render --gltf tests/assets/DamagedHelmet.glb --width 240 --height 240 --spp 32 --light 4 --tonemap aces --out out/helmet.png
       - uses: actions/upload-artifact@v4
         with:
           name: native-renders

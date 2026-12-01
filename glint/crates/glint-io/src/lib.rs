@@ -4,6 +4,8 @@
 //! writing PNG. M2 adds glTF 2.0 + extensions and HDRI; M2/M7 add EXR and
 //! 16-bit PNG.
 
+pub mod gltf;
+
 /// I/O failure.
 #[derive(Debug, thiserror::Error)]
 pub enum IoError {
@@ -33,6 +35,39 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     } else {
         1.055 * c.powf(1.0 / 2.4) - 0.055
     }
+}
+
+/// Tone mapping applied before the sRGB encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tonemap {
+    /// Clamp linear values to `[0, 1]`.
+    Clamp,
+    /// ACES filmic curve (Narkowicz 2015 fit of the RRT+ODT), per channel.
+    Aces,
+}
+
+/// ACES filmic approximation (Narkowicz, "ACES Filmic Tone Mapping Curve", 2015).
+pub fn aces_fit(x: f32) -> f32 {
+    let x = x.max(0.0);
+    (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
+}
+
+/// As [`resolve_accum_to_srgb8`] with an explicit tone mapping operator.
+pub fn resolve_accum_to_srgb8_with(accum: &[[f32; 4]], tm: Tonemap) -> Vec<u8> {
+    let map = |v: f32| match tm {
+        Tonemap::Clamp => v.clamp(0.0, 1.0),
+        Tonemap::Aces => aces_fit(v).clamp(0.0, 1.0),
+    };
+    let mut out = Vec::with_capacity(accum.len() * 4);
+    for px in accum {
+        let n = px[3].max(1.0);
+        for c in &px[..3] {
+            let v = linear_to_srgb(map(c / n));
+            out.push((v * 255.0 + 0.5) as u8);
+        }
+        out.push(255);
+    }
+    out
 }
 
 /// Resolve an accumulation buffer (`rgb` = radiance sum, `a` = sample count)
@@ -147,6 +182,19 @@ mod tests {
         assert_eq!((w, h), (3, 2));
         assert_eq!(back, img);
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn aces_is_monotonic_and_bounded() {
+        assert_eq!(aces_fit(0.0), 0.0);
+        let mut prev = -1.0;
+        for i in 0..200 {
+            let v = aces_fit(i as f32 * 0.05);
+            // The raw fit approaches 2.51/2.43 ≈ 1.033; output is clamped to [0, 1] later.
+            assert!(v >= prev && v <= 1.04);
+            prev = v;
+        }
+        assert!((aces_fit(1.0) - 0.80).abs() < 0.01, "{}", aces_fit(1.0));
     }
 
     #[test]
