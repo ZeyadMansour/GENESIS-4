@@ -9,6 +9,7 @@
 //     leaf (count > 0) => triangles left_first ..< left_first + count.
 //   * Traversal stack depth is TRACE_STACK_SIZE; builders must keep the tree
 //     shallower (SAH trees over 10^6 triangles are ~40 deep).
+// PathParams is 80 bytes (glint_core::gpu_types::PathParams).
 // Sources: Möller & Trumbore, JGT 1997 (triangles); slab test, Kay & Kajiya 1986.
 
 const T_MIN: f32 = 1e-5;
@@ -54,11 +55,16 @@ struct GpuSphere {
     _p2: u32,
 }
 
+// Principled material; CPU twin glint_core::gpu_types::GpuMaterial (48 bytes).
 struct GpuMaterial {
     albedo: vec3<f32>,
-    _p0: u32,
+    metallic: f32,
     emission: vec3<f32>,
+    roughness: f32,
+    specular: f32,
+    _p0: u32,
     _p1: u32,
+    _p2: u32,
 }
 
 struct PathParams {
@@ -76,9 +82,14 @@ struct PathParams {
     tri_count: u32,
     env: vec3<f32>,
     flags: u32,
+    emitter_count: u32,
+    light_area: f32,
+    _p0: u32,
+    _p1: u32,
 }
 
 const FLAG_USE_BVH: u32 = 1u;
+const FLAG_NEE: u32 = 2u;
 
 @group(0) @binding(0) var<uniform> params: PathParams;
 @group(0) @binding(1) var<uniform> camera: CameraUniforms;
@@ -151,9 +162,10 @@ fn intersect_aabb(o: vec3<f32>, inv_d: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f3
     return T_MAX;
 }
 
-fn intersect_scene(o: vec3<f32>, d: vec3<f32>) -> Hit {
+// Closest hit with distance < tmax; `kind == KIND_MISS` if none.
+fn intersect_scene(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> Hit {
     var hit: Hit;
-    hit.t = T_MAX;
+    hit.t = tmax;
     hit.kind = KIND_MISS;
     hit.index = 0u;
     hit.material = 0u;
