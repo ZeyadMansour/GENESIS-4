@@ -449,6 +449,53 @@ impl Scene {
     /// White-furnace scene: albedo-`albedo` sphere (radius 1) under a uniform
     /// environment of radiance 1. Convex, so the expected image is exactly
     /// `albedo` on the sphere and 1 on the background.
+    /// Dispersion test scene (Mitsuba comparison): a dispersive glass sphere (BK7-like,
+    /// n = 1.5046 + 0.0042 / λ²) in front of a backdrop whose left half is coloured
+    /// (0.8, 0.3, 0.2) and whose right half is grey (0.5), under a uniform environment of 1.
+    /// The edge between the halves is refracted by the sphere, so dispersion shows as colour
+    /// fringes. Camera 5 units back, vertical fov 30°.
+    pub fn glass_edge() -> Self {
+        Self::glass_edge_with(0.0042)
+    }
+
+    /// `glass_edge` with Cauchy coefficient `cauchy_b` (0 = constant index 1.5046).
+    pub fn glass_edge_with(cauchy_b: f32) -> Self {
+        let mut scene = Scene::new(Camera {
+            origin: [0.0, 0.0, 5.0],
+            target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 30.0,
+        });
+        let left = scene.add_material([0.8, 0.3, 0.2], [0.0; 3]);
+        let right = scene.add_material([0.5; 3], [0.0; 3]);
+        let glass = scene.add_dispersive_glass(1.5046, cauchy_b);
+        let towards = [0.0, 0.0, 5.0];
+        scene.add_quad_facing(
+            [
+                [-10.0, -10.0, -3.0],
+                [0.0, -10.0, -3.0],
+                [0.0, 10.0, -3.0],
+                [-10.0, 10.0, -3.0],
+            ],
+            towards,
+            left,
+        );
+        scene.add_quad_facing(
+            [
+                [0.0, -10.0, -3.0],
+                [10.0, -10.0, -3.0],
+                [10.0, 10.0, -3.0],
+                [0.0, 10.0, -3.0],
+            ],
+            towards,
+            right,
+        );
+        scene.add_sphere([0.0; 3], 1.0, glass);
+        scene.environment = [1.0; 3];
+        scene
+    }
+
+    /// Grey sphere under a uniform environment (white furnace test).
     pub fn furnace_sphere(albedo: f32) -> Self {
         let mut s = Scene::new(Camera {
             origin: [0.0, 0.0, 4.0],
@@ -561,6 +608,8 @@ impl Scene {
             "furnace-0.5" => Some(Self::furnace_sphere(0.5)),
             "furnace-inside" => Some(Self::furnace_enclosure(0.5)),
             "soup" => Some(Self::triangle_soup(3000, 1)),
+            "glass-edge" => Some(Self::glass_edge()),
+            "glass-edge-const" => Some(Self::glass_edge_with(0.0)),
             _ => None,
         }
     }
@@ -568,6 +617,7 @@ impl Scene {
     /// Names accepted by [`Scene::builtin`].
     pub const BUILTIN_NAMES: &'static [&'static str] = &[
         "cornell",
+        "glass-edge",
         "furnace",
         "furnace-0.5",
         "furnace-inside",

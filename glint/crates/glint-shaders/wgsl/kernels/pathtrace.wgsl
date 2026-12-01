@@ -304,8 +304,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (rng_next(&rng) >= q) {
                 break;
             }
+            // The path weight is throughput × SPEC_TP; dividing the grey part once is enough.
             throughput /= q;
-            SPEC_TP /= q;
         }
     }
 

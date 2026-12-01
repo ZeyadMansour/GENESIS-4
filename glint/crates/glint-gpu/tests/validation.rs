@@ -1192,3 +1192,55 @@ fn spectral_uplifted_albedo_matches_rgb() {
         assert!((r[c] - albedo[c]).abs() < 0.02, "rgb channel {c}: {r:?}");
     }
 }
+
+/// Regression: spectral and RGB agree through glass over a diffuse backdrop, with Russian
+/// roulette on. (A double division of the spectral weight by the roulette probability made
+/// spectral 10% brighter here.)
+#[test]
+fn spectral_glass_over_diffuse_matches_rgb() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 5.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let back = scene.add_material([0.5; 3], [0.0; 3]);
+    let glass = scene.add_glass(1.5046);
+    scene.add_quad_facing(
+        [
+            [-10.0, -10.0, -3.0],
+            [10.0, -10.0, -3.0],
+            [10.0, 10.0, -3.0],
+            [-10.0, 10.0, -3.0],
+        ],
+        [0.0, 0.0, 5.0],
+        back,
+    );
+    scene.add_sphere([0.0; 3], 1.0, glass);
+    scene.environment = [1.0; 3];
+    let disk = |img: &[f32]| {
+        let mut acc = 0.0f64;
+        let mut n = 0.0;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let dx = x as f32 + 0.5 - 32.0;
+                let dy = y as f32 + 0.5 - 32.0;
+                if dx * dx + dy * dy < 20.0 * 20.0 {
+                    acc += img[3 * (y * 64 + x) as usize + 1] as f64;
+                    n += 1.0;
+                }
+            }
+        }
+        acc / n
+    };
+    let opts = |spectral| PathTracerOptions {
+        max_bounces: 16,
+        spectral,
+        ..Default::default()
+    };
+    let s = disk(&render(&ctx, &scene, (64, 64, 2), 512, opts(true)));
+    let r = disk(&render(&ctx, &scene, (64, 64, 2), 512, opts(false)));
+    eprintln!("glass over diffuse: spectral {s:.4} rgb {r:.4}");
+    assert!((s / r - 1.0).abs() < 0.01, "spectral {s} vs rgb {r}");
+}
