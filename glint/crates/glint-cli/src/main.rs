@@ -234,6 +234,8 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 use_bvh: !args.has("--brute"),
                 use_nee: !args.has("--no-nee"),
                 wavefront: args.has("--wavefront"),
+                // --no-mips samples only level 0, for isolating mip selection in comparisons.
+                mipmaps: !args.has("--no-mips"),
                 tile_size: args.get("--tile", glint_core::settings::DEFAULT_TILE_SIZE_PX)?,
                 ..Default::default()
             };
