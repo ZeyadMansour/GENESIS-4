@@ -16,6 +16,10 @@ NPM = {"vite": "MIT", "typescript": "Apache-2.0", "@webgpu/types": "BSD-3-Clause
        "playwright (CI smoke test only)": "Apache-2.0"}
 
 
+# Python reference-image tooling (tests/scripts/render_mitsuba.py), dev only.
+PYTHON = {"mitsuba (reference renderer)": "BSD-3-Clause", "numpy": "BSD-3-Clause"}
+
+
 def licenses_ok(expr: str) -> bool:
     """True if some alternative of the SPDX expression is fully allowed."""
     expr = expr.replace("/", " OR ")
@@ -53,6 +57,9 @@ def render(pkgs):
     out += ["", "## JavaScript tooling (dev only, not shipped)", "",
             "| Package | License |", "|---|---|"]
     out += [f"| {n} | {l} |" for n, l in NPM.items()]
+    out += ["", "## Python reference tooling (dev only, not shipped)", "",
+            "| Package | License |", "|---|---|"]
+    out += [f"| {n} | {l} |" for n, l in PYTHON.items()]
     return "\n".join(out) + "\n"
 
 

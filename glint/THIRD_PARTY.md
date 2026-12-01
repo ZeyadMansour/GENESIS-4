@@ -127,3 +127,10 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | typescript | Apache-2.0 |
 | @webgpu/types | BSD-3-Clause |
 | playwright (CI smoke test only) | Apache-2.0 |
+
+## Python reference tooling (dev only, not shipped)
+
+| Package | License |
+|---|---|
+| mitsuba (reference renderer) | BSD-3-Clause |
+| numpy | BSD-3-Clause |

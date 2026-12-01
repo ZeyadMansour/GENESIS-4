@@ -50,10 +50,12 @@ jobs:
           cargo run --release --locked -p glint-cli -- info
           cargo run --release --locked -p glint-cli -- selftest
           mkdir -p out && cargo run --release --locked -p glint-cli -- hello --out out/hello.png
+          cargo run --release --locked -p glint-cli -- render --scene cornell --width 128 --height 128 --spp 256 --out out/cornell.png --pfm out/cornell.pfm
+          cargo run --release --locked -p glint-cli -- compare out/cornell.pfm tests/golden/cornell_128_mitsuba_32768spp.pfm
       - uses: actions/upload-artifact@v4
         with:
-          name: hello-native
-          path: glint/out/hello.png
+          name: native-renders
+          path: glint/out/*.png
 
   web:
     runs-on: ubuntu-24.04

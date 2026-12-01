@@ -1,5 +1,24 @@
 # Changelog
 
+## M1 — Minimal path tracer (2026-12-01)
+
+* Scene model (triangles, spheres, diffuse + emissive materials, pinhole
+  camera, constant environment) with builders for the Cornell box, furnace
+  scenes and a random triangle soup.
+* Binned-SAH BVH (16 bins, ≤4 triangles per leaf, depth-first layout with
+  adjacent siblings), CPU traversal oracle, invariant tests.
+* `pathtrace.wgsl`: megakernel with cosine-weighted diffuse sampling, Russian
+  roulette, brute-force and BVH traversal; tiled dispatch with one submission
+  per tile; deterministic per-pixel RNG.
+* Image metrics (RMSE, relMSE, PSNR, SSIM) in `glint-core`; PFM I/O.
+* `glint render | compare | scene-dump`; Mitsuba 3 reference script and a
+  32768 spp golden image.
+* Validation gates: white furnace (convex and enclosed), BVH == brute force,
+  tiling invariance, determinism, convergence slope -0.499, Mitsuba agreement
+  (ratio 1.03). See `docs/validation.md`.
+* Web demo now path-traces the Cornell box; new `readRegionMean` and
+  `bruteForce` options in the TypeScript API.
+
 ## M0 — Foundation (2026-12-01)
 
 * Cargo workspace with the eight crates from the brief (§5.1) under `glint/`.

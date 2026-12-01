@@ -4,16 +4,16 @@ A browser-native, physically based, progressive **path tracer** built on
 **WebGPU**. Rust core (compiled natively and to WASM), WGSL shaders and a thin
 TypeScript API.
 
-> Status: **M0 — Foundation** complete. The engine renders a compute-shader
-> test image progressively on native (Vulkan/Metal/DX12) and in the browser,
-> with bit-exact CPU/GPU agreement. Path tracing starts in M1.
-> See [`docs/reports/M0.md`](docs/reports/M0.md).
+> Status: **M1 — Minimal path tracer** complete. A progressive, BVH-accelerated
+> diffuse path tracer renders the Cornell box on native and in the browser and
+> agrees with Mitsuba 3 (see [`docs/validation.md`](docs/validation.md)).
+> Reports: [`M0`](docs/reports/M0.md), [`M1`](docs/reports/M1.md). Next: M2.
 
 ## Layout
 
 ```
 crates/
-  glint-core      settings, GPU-shared structs, hashing (scene/BVH from M1)
+  glint-core      scene, BVH, CPU intersection, metrics, GPU-shared structs, hashing
   glint-gpu       wgpu device, capabilities, device-loss, kernels, readback
   glint-shaders   WGSL sources + #include/#define/#ifdef preprocessor + naga validation
   glint-spectral  spectral rendering (M3)
@@ -34,6 +34,8 @@ Native (needs a Vulkan/Metal/DX12 GPU, or Mesa lavapipe):
 cargo run -p glint-cli -- info        # adapter, features, limits
 cargo run -p glint-cli -- selftest    # GPU vs CPU hash kernel, bit-exact
 cargo run -p glint-cli -- hello --out hello.png --samples 64
+cargo run --release -p glint-cli -- render --scene cornell --spp 256 --out cornell.png
+cargo run --release -p glint-cli -- compare a.pfm b.pfm   # RMSE, relMSE, PSNR, SSIM
 GLINT_REQUIRE_GPU=1 cargo test --workspace
 ```
 

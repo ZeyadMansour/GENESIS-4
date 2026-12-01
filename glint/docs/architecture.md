@@ -41,6 +41,26 @@ From M2 the sample kernel becomes a **wavefront** pipeline (generate,
 intersect, material sort, shade + NEE/MIS, extend with queue compaction,
 accumulate) with structure-of-arrays path state in storage buffers.
 
+## M1 path tracer
+
+`PathTracer` (glint-gpu) uploads `Scene::to_gpu()` (BVH nodes, reordered
+triangles, spheres, materials) and runs `kernels/pathtrace.wgsl`, a megakernel
+(one invocation = one pixel = one sample) until the M2 wavefront split.
+
+* **Estimator:** unidirectional, cosine-weighted diffuse sampling so
+  `f·cosθ/pdf = albedo`; Russian roulette from bounce 3 with
+  `q = clamp(max throughput, 0.05, 1)`; emission counted on front sides only;
+  constant environment on escape. No NEE yet.
+* **Tiling:** the image is split into `tile_size²` tiles (default 128). Each tile
+  is its own dispatch and queue submission; tile parameters occupy one
+  dynamic-offset uniform slot each, written once per sample.
+* **RNG:** PCG32 seeded from `(seed, frame_index, pixel)`; independent of tile
+  size, so tiling never changes the image. Sobol/Owen is planned for M2.
+* **BVH:** binned SAH, depth-first, siblings adjacent. Spheres stay outside
+  the BVH (few, brute-forced). Traversal stack is 64 entries, near child first.
+* **Ray epsilon:** origins move 1e-4 along the facing normal, `t_min` is 1e-5
+  (scene units are metres-scale). Revisit when scenes span orders of magnitude.
+
 ## Crates
 
 | Crate | Responsibility |
