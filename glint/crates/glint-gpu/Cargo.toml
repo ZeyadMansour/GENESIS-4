@@ -17,6 +17,7 @@ futures-channel.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true
+glint-io.workspace = true
 wgpu.workspace = true
 
 [lints]

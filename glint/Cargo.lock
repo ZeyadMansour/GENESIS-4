@@ -353,6 +353,7 @@ dependencies = [
  "glint-core",
  "glint-gpu",
  "glint-io",
+ "glint-shaders",
  "log",
  "pollster",
 ]
@@ -376,6 +377,7 @@ dependencies = [
  "bytemuck",
  "futures-channel",
  "glint-core",
+ "glint-io",
  "glint-shaders",
  "log",
  "pollster",

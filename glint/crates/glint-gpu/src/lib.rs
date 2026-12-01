@@ -17,10 +17,12 @@ pub mod context;
 pub mod error;
 pub mod hello;
 pub mod kernel;
+pub mod pathtracer;
 pub mod readback;
 pub mod selftest;
 
 pub use caps::Capabilities;
 pub use context::{ContextOptions, GpuContext};
 pub use error::GpuError;
+pub use pathtracer::{PathTracer, PathTracerOptions};
 pub use wgpu;

@@ -10,6 +10,12 @@ pub enum IoError {
     /// Encoder/decoder error.
     #[error("image: {0}")]
     Image(#[from] image::ImageError),
+    /// Filesystem error.
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    /// Malformed file.
+    #[error("format: {0}")]
+    Format(String),
     /// Buffer did not match the stated dimensions.
     #[error("buffer has {got} texels, expected {expected}")]
     SizeMismatch {
@@ -44,6 +50,72 @@ pub fn resolve_accum_to_srgb8(accum: &[[f32; 4]]) -> Vec<u8> {
     out
 }
 
+/// Write an RGB `f32` image as a little-endian PFM (Portable Float Map).
+/// Rows are stored bottom-to-top per the format; `rgb` is top-to-bottom.
+pub fn write_pfm(
+    path: impl AsRef<std::path::Path>,
+    width: u32,
+    height: u32,
+    rgb: &[f32],
+) -> Result<(), IoError> {
+    let expected = (width * height) as usize;
+    if rgb.len() != expected * 3 {
+        return Err(IoError::SizeMismatch {
+            got: rgb.len() / 3,
+            expected,
+        });
+    }
+    let mut out = format!("PF\n{width} {height}\n-1.0\n").into_bytes();
+    for y in (0..height as usize).rev() {
+        for v in &rgb[y * width as usize * 3..(y + 1) * width as usize * 3] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// Read a little-endian RGB PFM written by [`write_pfm`] or Mitsuba/numpy
+/// tools. Returns `(width, height, rgb top-to-bottom)`.
+pub fn read_pfm(path: impl AsRef<std::path::Path>) -> Result<(u32, u32, Vec<f32>), IoError> {
+    let data = std::fs::read(path)?;
+    let bad = |m: &str| IoError::Format(m.to_owned());
+    let mut pos = 0;
+    let mut token = || -> Result<String, IoError> {
+        while data.get(pos).is_some_and(|c| c.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        let start = pos;
+        while data.get(pos).is_some_and(|c| !c.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        String::from_utf8(data[start..pos].to_vec()).map_err(|_| bad("non-utf8 header"))
+    };
+    if token()? != "PF" {
+        return Err(bad("not a 3-channel PFM"));
+    }
+    let w: u32 = token()?.parse().map_err(|_| bad("width"))?;
+    let h: u32 = token()?.parse().map_err(|_| bad("height"))?;
+    let scale: f32 = token()?.parse().map_err(|_| bad("scale"))?;
+    if scale >= 0.0 {
+        return Err(bad("only little-endian PFM (negative scale) is supported"));
+    }
+    pos += 1; // single whitespace after the header
+    let n = (w * h * 3) as usize;
+    let body = data
+        .get(pos..pos + n * 4)
+        .ok_or_else(|| bad("truncated pixel data"))?;
+    let flat: Vec<f32> = body
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let mut rgb = Vec::with_capacity(n);
+    for y in (0..h as usize).rev() {
+        rgb.extend_from_slice(&flat[y * w as usize * 3..(y + 1) * w as usize * 3]);
+    }
+    Ok((w, h, rgb))
+}
+
 /// Write an 8-bit RGBA PNG.
 pub fn write_png_rgba8(
     path: impl AsRef<std::path::Path>,
@@ -65,6 +137,17 @@ pub fn write_png_rgba8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pfm_round_trip() {
+        let dir = std::env::temp_dir().join("glint-pfm-test.pfm");
+        let img: Vec<f32> = (0..3 * 2 * 3).map(|i| i as f32 * 0.5).collect();
+        write_pfm(&dir, 3, 2, &img).unwrap();
+        let (w, h, back) = read_pfm(&dir).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(back, img);
+        let _ = std::fs::remove_file(dir);
+    }
 
     #[test]
     fn srgb_endpoints() {

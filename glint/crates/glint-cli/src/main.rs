@@ -4,6 +4,12 @@
 //! glint info                       adapter, backend, features and limits
 //! glint selftest [--count N] [--seed S]
 //!                                  GPU hash kernel vs CPU, bit-exact
+//! glint render [--scene NAME] [--width W] [--height H] [--spp N] [--bounces N]
+//!              [--brute] [--tile T] [--out F.png] [--pfm F.pfm]
+//!                                  path trace a built-in scene
+//! glint compare TEST.pfm REF.pfm   RMSE, relMSE, PSNR, SSIM, mean RGB
+//! glint scene-dump NAME [--width W] [--height H] [--bounces N]
+//!                                  scene JSON for the Mitsuba reference script
 //! glint hello [--out F] [--samples N] [--width W] [--height H] [--seed S]
 //!                                  render the M0 triangle to PNG
 //! ```
@@ -12,9 +18,18 @@
 use std::{process::ExitCode, time::Instant};
 
 use glint_core::RenderSettings;
-use glint_gpu::{ContextOptions, GpuContext, GpuError, hello::HelloRenderer, selftest};
+use glint_core::{Scene, metrics, settings::DEFAULT_MAX_BOUNCES};
+use glint_gpu::{
+    ContextOptions, GpuContext, GpuError, PathTracer, PathTracerOptions, hello::HelloRenderer,
+    selftest,
+};
 
-const USAGE: &str = "usage: glint <info|selftest|hello> [options]\n\
+const USAGE: &str = "usage: glint <info|selftest|hello|render|compare|scene-dump> [options]\n\
+  render:   --scene cornell|furnace|furnace-0.5|furnace-inside (default cornell)\n\
+            --width W --height H --spp N --bounces N --tile T --brute\n\
+            --out FILE.png --pfm FILE.pfm\n\
+  compare:  TEST.pfm REF.pfm\n\
+  scene-dump: NAME [--width W --height H --bounces N]\n\
   selftest: --count N (default 1048576) --seed S\n\
   hello:    --out FILE (default hello.png) --samples N (default 64)\n\
             --width W --height H --seed S";
@@ -23,6 +38,15 @@ const USAGE: &str = "usage: glint <info|selftest|hello> [options]\n\
 struct Args(Vec<String>);
 
 impl Args {
+    fn has(&self, flag: &str) -> bool {
+        self.0.iter().any(|a| a == flag)
+    }
+
+    fn opt(&self, flag: &str) -> Option<&str> {
+        let i = self.0.iter().position(|a| a == flag)?;
+        self.0.get(i + 1).map(String::as_str)
+    }
+
     fn get<T: std::str::FromStr>(&self, flag: &str, default: T) -> Result<T, String> {
         match self.0.iter().position(|a| a == flag) {
             None => Ok(default),
@@ -121,6 +145,95 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             if !errs.is_empty() {
                 return Err(format!("GPU errors: {errs:?}"));
             }
+            Ok(true)
+        }
+        "render" => {
+            let name: String = args.get("--scene", "cornell".to_string())?;
+            let scene = Scene::builtin(&name).ok_or(format!(
+                "unknown scene '{name}' (try {:?})",
+                Scene::BUILTIN_NAMES
+            ))?;
+            let d = RenderSettings::default();
+            let settings = RenderSettings {
+                width: args.get("--width", 256)?,
+                height: args.get("--height", 256)?,
+                seed: args.get("--seed", d.seed)?,
+            };
+            let spp: u32 = args.get("--spp", 64)?;
+            let opts = PathTracerOptions {
+                max_bounces: args.get("--bounces", DEFAULT_MAX_BOUNCES)?,
+                use_bvh: !args.has("--brute"),
+                tile_size: args.get("--tile", glint_core::settings::DEFAULT_TILE_SIZE_PX)?,
+                ..Default::default()
+            };
+            let ctx = context().await.map_err(|e| e.to_string())?;
+            let mut pt = PathTracer::new(&ctx, &scene, settings, opts)
+                .await
+                .map_err(|e| e.to_string())?;
+            let t = Instant::now();
+            pt.render_samples(&ctx, spp);
+            let img = pt.read_image(&ctx).await.map_err(|e| e.to_string())?;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "{name}: {}x{} @ {spp} spp, {} tiles/sample, {} in {ms:.0} ms on {} ({})",
+                settings.width,
+                settings.height,
+                pt.tile_count(),
+                if opts.use_bvh { "BVH" } else { "brute force" },
+                ctx.caps.adapter_name,
+                ctx.caps.backend
+            );
+            if let Some(path) = args.opt("--out") {
+                let accum: Vec<[f32; 4]> = img
+                    .chunks_exact(3)
+                    .map(|p| [p[0], p[1], p[2], 1.0])
+                    .collect();
+                let rgba = glint_io::resolve_accum_to_srgb8(&accum);
+                glint_io::write_png_rgba8(path, settings.width, settings.height, &rgba)
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(path) = args.opt("--pfm") {
+                glint_io::write_pfm(path, settings.width, settings.height, &img)
+                    .map_err(|e| e.to_string())?;
+            }
+            let errs = ctx.take_errors();
+            if !errs.is_empty() {
+                return Err(format!("GPU errors: {errs:?}"));
+            }
+            Ok(true)
+        }
+        "compare" => {
+            let (a, b) = match (args.0.first(), args.0.get(1)) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(USAGE.to_string()),
+            };
+            let (wa, ha, ia) = glint_io::read_pfm(a).map_err(|e| e.to_string())?;
+            let (wb, hb, ib) = glint_io::read_pfm(b).map_err(|e| e.to_string())?;
+            if (wa, ha) != (wb, hb) {
+                return Err(format!("size mismatch: {wa}x{ha} vs {wb}x{hb}"));
+            }
+            let (m_t, m_r) = (metrics::mean_rgb(&ia), metrics::mean_rgb(&ib));
+            println!("rmse     {:.6}", metrics::rmse(&ia, &ib));
+            println!("rel_mse  {:.6}", metrics::rel_mse(&ia, &ib));
+            println!("psnr     {:.2} dB (peak 1.0)", metrics::psnr(&ia, &ib, 1.0));
+            println!(
+                "ssim     {:.4}",
+                metrics::ssim(&ia, &ib, wa as usize, ha as usize, 1.0)
+            );
+            println!("mean rgb test {m_t:.4?}  ref {m_r:.4?}");
+            Ok(true)
+        }
+        "scene-dump" => {
+            let name = args.0.first().ok_or(USAGE)?;
+            let scene = Scene::builtin(name).ok_or(format!("unknown scene '{name}'"))?;
+            print!(
+                "{}",
+                scene.to_json(
+                    args.get("--width", 256)?,
+                    args.get("--height", 256)?,
+                    args.get("--bounces", DEFAULT_MAX_BOUNCES)?
+                )
+            );
             Ok(true)
         }
         _ => Err(format!("unknown command '{cmd}'\n{USAGE}")),

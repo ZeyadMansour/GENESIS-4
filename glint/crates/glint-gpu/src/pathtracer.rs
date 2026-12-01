@@ -1,0 +1,452 @@
+//! M1 progressive path tracer: uploads a [`Scene`] and its BVH, then adds
+//! samples tile by tile into an f32 accumulation buffer.
+//!
+//! **Watchdog safety.** Every tile is its own dispatch *and* its own queue
+//! submission, and tile parameters live in one dynamic-offset uniform slot per
+//! tile, so no single submission ever covers more than
+//! `tile_size² × max_bounces` ray queries (brief §2, §6).
+//!
+//! The accumulation buffer is written only by the sampling kernel; the
+//! optional present pass reads it (ground truth is never modified).
+
+use glint_core::{
+    CameraUniforms, FrameUniforms, PathParams, RenderSettings, Scene,
+    settings::{DEFAULT_MAX_BOUNCES, DEFAULT_RR_START_BOUNCE, DEFAULT_TILE_SIZE_PX},
+};
+use wgpu::util::DeviceExt;
+
+use crate::{GpuContext, GpuError, kernel, readback};
+
+/// Bytes per accumulation texel (`vec4<f32>`).
+pub const ACCUM_TEXEL_BYTES: u64 = 16;
+
+/// Tunables for [`PathTracer`].
+#[derive(Debug, Clone, Copy)]
+pub struct PathTracerOptions {
+    /// Maximum scattering events per path.
+    pub max_bounces: u32,
+    /// Bounce index where Russian roulette begins.
+    pub rr_start_bounce: u32,
+    /// Traverse the BVH (otherwise brute-force every triangle; for validation).
+    pub use_bvh: bool,
+    /// Tile edge in pixels.
+    pub tile_size: u32,
+    /// Surface format to build the present pipeline for (`None`: headless).
+    pub present_format: Option<wgpu::TextureFormat>,
+}
+
+impl Default for PathTracerOptions {
+    fn default() -> Self {
+        Self {
+            max_bounces: DEFAULT_MAX_BOUNCES,
+            rr_start_bounce: DEFAULT_RR_START_BOUNCE,
+            use_bvh: true,
+            tile_size: DEFAULT_TILE_SIZE_PX,
+            present_format: None,
+        }
+    }
+}
+
+/// GPU path tracer for one scene and image size.
+pub struct PathTracer {
+    settings: RenderSettings,
+    opts: PathTracerOptions,
+    frame_index: u32,
+    base_params: PathParams,
+    tiles: Vec<(u32, u32, u32, u32)>,
+    stride: usize,
+    params_buf: wgpu::Buffer,
+    accum: wgpu::Buffer,
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    present: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
+}
+
+/// Storage buffer from a slice; an empty slice becomes one zeroed element
+/// (WebGPU forbids zero-sized bindings).
+fn storage<T: bytemuck::Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
+    let dummy = [T::zeroed()];
+    let data = if data.is_empty() { &dummy[..] } else { data };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(data),
+        usage: wgpu::BufferUsages::STORAGE,
+    })
+}
+
+/// Split a `w × h` image into `(x, y, w, h)` tiles of at most `tile` pixels.
+pub fn plan_tiles(w: u32, h: u32, tile: u32) -> Vec<(u32, u32, u32, u32)> {
+    let tile = tile.max(1);
+    let mut v = Vec::new();
+    for y in (0..h).step_by(tile as usize) {
+        for x in (0..w).step_by(tile as usize) {
+            v.push((x, y, tile.min(w - x), tile.min(h - y)));
+        }
+    }
+    v
+}
+
+fn bgl_entry(
+    binding: u32,
+    ty: wgpu::BufferBindingType,
+    dynamic: bool,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: dynamic,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+impl PathTracer {
+    /// Upload `scene` and build pipelines.
+    pub async fn new(
+        ctx: &GpuContext,
+        scene: &Scene,
+        settings: RenderSettings,
+        opts: PathTracerOptions,
+    ) -> Result<Self, GpuError> {
+        ctx.check_alive()?;
+        let device = &ctx.device;
+        let limits = &ctx.caps.limits;
+        let accum_size = settings.pixel_count() as u64 * ACCUM_TEXEL_BYTES;
+        if accum_size > limits.max_storage_buffer_binding_size {
+            return Err(GpuError::OutOfMemory(format!(
+                "accumulation buffer of {accum_size} bytes exceeds maxStorageBufferBindingSize"
+            )));
+        }
+
+        let gpu = scene.to_gpu();
+        let camera: CameraUniforms = scene
+            .camera
+            .uniforms(settings.width as f32 / settings.height as f32);
+        let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("camera"),
+            contents: bytemuck::bytes_of(&camera),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let nodes = storage(device, "bvh-nodes", &gpu.nodes);
+        let tris = storage(device, "triangles", &gpu.triangles);
+        let spheres = storage(device, "spheres", &gpu.spheres);
+        let mats = storage(device, "materials", &gpu.materials);
+        let accum = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("accum"),
+            size: accum_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let tiles = plan_tiles(settings.width, settings.height, opts.tile_size);
+        let stride = (limits.min_uniform_buffer_offset_alignment as usize)
+            .max(std::mem::size_of::<PathParams>());
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path-params"),
+            size: (stride * tiles.len()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let base_params = PathParams {
+            width: settings.width,
+            height: settings.height,
+            frame_index: 0,
+            seed: settings.seed,
+            tile_x: 0,
+            tile_y: 0,
+            tile_w: 0,
+            tile_h: 0,
+            max_bounces: opts.max_bounces,
+            rr_start_bounce: opts.rr_start_bounce,
+            sphere_count: gpu.spheres.len() as u32,
+            tri_count: gpu.triangles.len() as u32,
+            env: scene.environment,
+            flags: if opts.use_bvh {
+                PathParams::FLAG_USE_BVH
+            } else {
+                0
+            },
+        };
+
+        let defines = ctx.caps.shader_defines();
+        let (module, _) = kernel::compile(ctx, "kernels/pathtrace.wgsl", &defines).await?;
+        let ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pathtrace-bgl"),
+            entries: &[
+                bgl_entry(0, wgpu::BufferBindingType::Uniform, true),
+                bgl_entry(1, wgpu::BufferBindingType::Uniform, false),
+                bgl_entry(2, ro, false),
+                bgl_entry(3, ro, false),
+                bgl_entry(4, ro, false),
+                bgl_entry(5, ro, false),
+                bgl_entry(
+                    6,
+                    wgpu::BufferBindingType::Storage { read_only: false },
+                    false,
+                ),
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pathtrace-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline =
+            kernel::compute_pipeline(ctx, "pathtrace", &module, "main", Some(&layout)).await?;
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pathtrace-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<PathParams>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: camera_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: tris.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: spheres.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: mats.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: accum.as_entire_binding(),
+                },
+            ],
+        });
+
+        let present = match opts.present_format {
+            None => None,
+            Some(format) => {
+                Some(Self::build_present(ctx, &defines, format, &settings, &accum).await?)
+            }
+        };
+
+        Ok(Self {
+            settings,
+            opts,
+            frame_index: 0,
+            base_params,
+            tiles,
+            stride,
+            params_buf,
+            accum,
+            pipeline,
+            bind_group,
+            present,
+        })
+    }
+
+    async fn build_present(
+        ctx: &GpuContext,
+        defines: &glint_shaders::Defines,
+        format: wgpu::TextureFormat,
+        settings: &RenderSettings,
+        accum: &wgpu::Buffer,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), GpuError> {
+        let mut d = defines.clone();
+        if !format.is_srgb() {
+            d.flag("OUTPUT_LINEAR_TO_SRGB");
+        }
+        let (pmod, _) = kernel::compile(ctx, "kernels/present.wgsl", &d).await?;
+        let pipeline = ctx
+            .scoped(|dev| {
+                dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("present"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &pmod,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &pmod,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(format.into())],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .await?;
+        let frame = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("frame-uniforms"),
+                contents: bytemuck::bytes_of(&FrameUniforms::new(settings, 0)),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present-bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: accum.as_entire_binding(),
+                },
+            ],
+        });
+        Ok((pipeline, bg))
+    }
+
+    /// Samples accumulated so far.
+    pub fn samples(&self) -> u32 {
+        self.frame_index
+    }
+
+    /// Render settings in use.
+    pub fn settings(&self) -> &RenderSettings {
+        &self.settings
+    }
+
+    /// Options in use.
+    pub fn options(&self) -> &PathTracerOptions {
+        &self.opts
+    }
+
+    /// Number of tiles per sample.
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Restart accumulation (camera/scene change).
+    pub fn reset(&mut self) {
+        self.frame_index = 0;
+    }
+
+    /// Add `n` samples per pixel. Each tile is a separate submission.
+    pub fn render_samples(&mut self, ctx: &GpuContext, n: u32) {
+        for _ in 0..n {
+            self.render_one_sample(ctx);
+        }
+    }
+
+    fn render_one_sample(&mut self, ctx: &GpuContext) {
+        let mut bytes = vec![0u8; self.stride * self.tiles.len()];
+        for (i, &(x, y, w, h)) in self.tiles.iter().enumerate() {
+            let p = PathParams {
+                frame_index: self.frame_index,
+                tile_x: x,
+                tile_y: y,
+                tile_w: w,
+                tile_h: h,
+                ..self.base_params
+            };
+            let o = i * self.stride;
+            bytes[o..o + std::mem::size_of::<PathParams>()].copy_from_slice(bytemuck::bytes_of(&p));
+        }
+        ctx.queue.write_buffer(&self.params_buf, 0, &bytes);
+        let g = glint_core::settings::IMAGE_WORKGROUP_SIZE;
+        for (i, &(_, _, w, h)) in self.tiles.iter().enumerate() {
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("tile"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pathtrace-tile"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[(i * self.stride) as u32]);
+                pass.dispatch_workgroups(w.div_ceil(g), h.div_ceil(g), 1);
+            }
+            ctx.queue.submit([enc.finish()]);
+        }
+        self.frame_index += 1;
+    }
+
+    /// Record the resolve/present pass into `target` (no-op when headless).
+    pub fn present(&self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let Some((pipeline, bg)) = &self.present else {
+            return;
+        };
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("present"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Read back the accumulation buffer (`rgb` = radiance sum, `a` = samples).
+    pub async fn read_accum(&self, ctx: &GpuContext) -> Result<Vec<[f32; 4]>, GpuError> {
+        let bytes = readback::read_buffer(ctx, &self.accum, self.accum.size()).await?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+
+    /// Mean radiance image (`rgb` per pixel, sum / sample count).
+    pub async fn read_image(&self, ctx: &GpuContext) -> Result<Vec<f32>, GpuError> {
+        Ok(self
+            .read_accum(ctx)
+            .await?
+            .iter()
+            .flat_map(|p| {
+                let n = p[3].max(1.0);
+                [p[0] / n, p[1] / n, p[2] / n]
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_tiles;
+
+    #[test]
+    fn tiles_cover_image_exactly() {
+        let t = plan_tiles(300, 130, 128);
+        assert_eq!(t.len(), 3 * 2);
+        let area: u32 = t.iter().map(|&(_, _, w, h)| w * h).sum();
+        assert_eq!(area, 300 * 130);
+        assert!(
+            t.iter()
+                .all(|&(x, y, w, h)| x + w <= 300 && y + h <= 130 && w <= 128 && h <= 128)
+        );
+    }
+}
