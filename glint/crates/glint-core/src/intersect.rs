@@ -138,6 +138,7 @@ mod tests {
 
     fn tri() -> Triangle {
         Triangle {
+            tan: None,
             n: None,
             uv: None,
             v: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
@@ -163,12 +164,14 @@ mod tests {
     fn quad_has_no_cracks_along_shared_diagonal() {
         let q = [
             Triangle {
+                tan: None,
                 n: None,
                 uv: None,
                 v: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
                 material: 0,
             },
             Triangle {
+                tan: None,
                 n: None,
                 uv: None,
                 v: [[0.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],

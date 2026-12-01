@@ -73,6 +73,7 @@ struct VertexAttr {
     u: f32,
     v: vec2<f32>,
     _p: vec2<f32>,
+    tan: vec4<f32>,
 }
 
 struct PathParams {
@@ -496,19 +497,29 @@ fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial, lod: f
     let a0 = vattr[3u * hit.index];
     let a1 = vattr[3u * hit.index + 1u];
     let a2 = vattr[3u * hit.index + 2u];
-    let uv0 = vec2<f32>(a0.u, a0.v.x);
-    let duv1 = vec2<f32>(a1.u, a1.v.x) - uv0;
-    let duv2 = vec2<f32>(a2.u, a2.v.x) - uv0;
-    let det = duv1.x * duv2.y - duv2.x * duv1.y;
-    if (abs(det) < 1e-12) {
-        return ns;
+    var t: vec3<f32>;
+    var b: vec3<f32>;
+    if (a0.tan.w != 0.0) {
+        // glTF TANGENT: interpolated tangent, bitangent = N × T scaled by the handedness.
+        let bc = triangle_barycentrics(hit, p);
+        let tl = bc.x * a0.tan.xyz + bc.y * a1.tan.xyz + bc.z * a2.tan.xyz;
+        t = normalize(hit_to_world_dir(hit, tl) - ns * dot(ns, hit_to_world_dir(hit, tl)));
+        b = cross(ns, t) * a0.tan.w;
+    } else {
+        // No tangent supplied: derive the frame from the UV gradient of the triangle.
+        let uv0 = vec2<f32>(a0.u, a0.v.x);
+        let duv1 = vec2<f32>(a1.u, a1.v.x) - uv0;
+        let duv2 = vec2<f32>(a2.u, a2.v.x) - uv0;
+        let det = duv1.x * duv2.y - duv2.x * duv1.y;
+        if (abs(det) < 1e-12) {
+            return ns;
+        }
+        let r = 1.0 / det;
+        t = hit_to_world_dir(hit, (tri.e1 * duv2.y - tri.e2 * duv1.y) * r);
+        b = hit_to_world_dir(hit, (tri.e2 * duv1.x - tri.e1 * duv2.x) * r);
+        t = normalize(t - ns * dot(ns, t));
+        b = normalize(b - ns * dot(ns, b) - t * dot(t, b));
     }
-    let r = 1.0 / det;
-    // Tangent frame in the local triangle, carried to world space by the instance.
-    var t = hit_to_world_dir(hit, (tri.e1 * duv2.y - tri.e2 * duv1.y) * r);
-    var b = hit_to_world_dir(hit, (tri.e2 * duv1.x - tri.e1 * duv2.x) * r);
-    t = normalize(t - ns * dot(ns, t));
-    b = normalize(b - ns * dot(ns, b) - t * dot(t, b));
     let uv = surface_uv(hit, p);
     let c = textureSampleLevel(normal_tex, tex_sampler, uv, mat.normal_tex, lod).rgb * 2.0 - 1.0;
     return normalize(t * c.x + b * c.y + ns * c.z);

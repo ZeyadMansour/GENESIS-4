@@ -123,6 +123,7 @@ fn shared_structs() -> Vec<Shared> {
                 offset_of!(VertexAttr, u),
                 offset_of!(VertexAttr, v),
                 offset_of!(VertexAttr, _p),
+                offset_of!(VertexAttr, tan),
             ],
         },
         Shared {

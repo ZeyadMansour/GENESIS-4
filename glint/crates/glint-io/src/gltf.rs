@@ -61,6 +61,11 @@ fn transform_normal(m: &[[f32; 4]; 4], n: Vec3) -> Vec3 {
     if length(v) > 0.0 { normalize(v) } else { n }
 }
 
+/// Direction transform by the upper 3×3 block (not normalised).
+fn transform_dir(m: &[[f32; 4]; 4], d: Vec3) -> Vec3 {
+    [0, 1, 2].map(|r| m[0][r] * d[0] + m[1][r] * d[1] + m[2][r] * d[2])
+}
+
 /// Determinant of the upper-left 3×3 block (negative means mirrored).
 fn det3(m: &[[f32; 4]; 4]) -> f32 {
     let a = |c: usize, r: usize| m[c][r];
@@ -178,6 +183,15 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                 .map(|ns| ns.map(|n| transform_normal(&world, n)).collect());
             let uvs: Option<Vec<[f32; 2]>> =
                 reader.read_tex_coords(0).map(|t| t.into_f32().collect());
+            // TANGENT: xyz transformed as a direction; handedness flips with a mirror.
+            let tangents: Option<Vec<[f32; 4]>> = reader.read_tangents().map(|ts| {
+                ts.map(|t| {
+                    let d = transform_dir(&world, [t[0], t[1], t[2]]);
+                    let w = if flip { -t[3] } else { t[3] };
+                    [d[0], d[1], d[2], w]
+                })
+                .collect()
+            });
             let idx: Vec<u32> = match reader.read_indices() {
                 Some(i) => i.into_u32().collect(),
                 None => (0..pos.len() as u32).collect(),
@@ -206,10 +220,20 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                     let emissive_tex = m.emissive_texture().and_then(|t| {
                         texture_for(&mut scene, t.texture().source().index(), TexKind::Emissive)
                     });
+                    // KHR_materials_emissive_strength multiplies the emissive factor.
+                    let strength = file
+                        .document
+                        .as_json()
+                        .materials
+                        .get(m.index().unwrap_or(usize::MAX))
+                        .and_then(|mj| mj.extensions.as_ref())
+                        .and_then(|e| e.emissive_strength.as_ref())
+                        .map_or(1.0, |es| es.emissive_strength.0);
+                    let emissive = m.emissive_factor();
                     let id = scene.materials.len() as u32;
                     scene.materials.push(glint_core::Material {
                         albedo: [bc[0], bc[1], bc[2]],
-                        emission: m.emissive_factor(),
+                        emission: scale(emissive, strength),
                         metallic: pbr.metallic_factor(),
                         roughness: pbr.roughness_factor(),
                         specular: 0.5,
@@ -228,6 +252,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                 let mut v = corners.map(|i| pos[i]);
                 let mut n = normals.as_ref().map(|ns| corners.map(|i| ns[i]));
                 let mut uv = uvs.as_ref().map(|t| corners.map(|i| t[i]));
+                let mut tan = tangents.as_ref().map(|t| corners.map(|i| t[i]));
                 if flip {
                     v.swap(1, 2);
                     if let Some(n) = n.as_mut() {
@@ -235,6 +260,9 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                     }
                     if let Some(u) = uv.as_mut() {
                         u.swap(1, 2);
+                    }
+                    if let Some(t) = tan.as_mut() {
+                        t.swap(1, 2);
                     }
                 }
                 for p in &v {
@@ -248,6 +276,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                     material: mat,
                     n,
                     uv,
+                    tan,
                 });
             }
         }

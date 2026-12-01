@@ -218,6 +218,8 @@ pub struct VertexAttr {
     pub v: [f32; 2],
     /// Padding.
     pub _p: [f32; 2],
+    /// Tangent (xyz) and handedness (w); w = 0 means no tangent was supplied.
+    pub tan: [f32; 4],
 }
 
 /// Entry of the emissive-triangle list used for next-event estimation.
@@ -248,7 +250,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
-        assert_eq!(std::mem::size_of::<VertexAttr>(), 32);
+        assert_eq!(std::mem::size_of::<VertexAttr>(), 48);
         assert_eq!(std::mem::size_of::<GpuEmitter>(), 16);
     }
 }

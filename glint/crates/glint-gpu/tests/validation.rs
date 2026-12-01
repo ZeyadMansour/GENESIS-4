@@ -384,12 +384,14 @@ fn textured_quad_samples_base_colour_texture() {
         [-1.0, 1.0, 0.0],
     ];
     scene.triangles.push(glint_core::Triangle {
+        tan: None,
         v: [v[0], v[1], v[2]],
         material: m,
         n: None,
         uv: Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
     });
     scene.triangles.push(glint_core::Triangle {
+        tan: None,
         v: [v[0], v[2], v[3]],
         material: m,
         n: None,
@@ -491,12 +493,14 @@ fn emissive_texture_multiplies_emission() {
     ];
     let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     scene.triangles.push(glint_core::Triangle {
+        tan: None,
         v: [v[0], v[1], v[2]],
         material: m,
         n: None,
         uv: Some([uv[0], uv[1], uv[2]]),
     });
     scene.triangles.push(glint_core::Triangle {
+        tan: None,
         v: [v[0], v[2], v[3]],
         material: m,
         n: None,
@@ -541,12 +545,14 @@ fn mip_maps_suppress_checkerboard_aliasing() {
     ];
     let uv = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     scene.triangles.push(glint_core::Triangle {
+        tan: None,
         v: [v[0], v[1], v[2]],
         material: m,
         n: None,
         uv: Some([uv[0], uv[1], uv[2]]),
     });
     scene.triangles.push(glint_core::Triangle {
+        tan: None,
         v: [v[0], v[2], v[3]],
         material: m,
         n: None,
@@ -695,7 +701,11 @@ fn box_prototype(half: [f32; 3], material: u32) -> Vec<glint_core::Triangle> {
     tmp.add_box([0.0; 3], half, 0.0, m0);
     tmp.triangles
         .into_iter()
-        .map(|t| glint_core::Triangle { material, ..t })
+        .map(|t| glint_core::Triangle {
+            tan: None,
+            material,
+            ..t
+        })
         .collect()
 }
 
@@ -740,6 +750,7 @@ fn instanced_geometry_matches_flattened_geometry() {
                 [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r])
             });
             flat.triangles.push(glint_core::Triangle {
+                tan: None,
                 v,
                 material: mat,
                 n: None,
@@ -817,4 +828,61 @@ fn hundred_thousand_instances_build_and_render() {
     );
     let lit = img.chunks_exact(3).filter(|p| p[2] > 0.01).count();
     assert!(lit > 0, "some instanced geometry must be visible");
+}
+
+/// The wavefront kernel (queues, compaction, indirect dispatch) computes the same
+/// image as the megakernel: same operations, same sampler dimensions, so results must
+/// agree to float rounding.
+#[test]
+fn wavefront_matches_megakernel() {
+    let Some(ctx) = ctx() else { return };
+    let scene = Scene::cornell_box();
+    let (w, h, seed) = (64u32, 64u32, 17u32);
+    let settings = glint_core::RenderSettings {
+        width: w,
+        height: h,
+        seed,
+    };
+    let mut wf = pollster::block_on(glint_gpu::PathTracer::new(
+        &ctx,
+        &scene,
+        settings,
+        PathTracerOptions {
+            wavefront: true,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert!(
+        wf.uses_wavefront(),
+        "lavapipe should allow the wavefront's storage buffers"
+    );
+    wf.render_samples(&ctx, 4);
+    let a = pollster::block_on(wf.read_image(&ctx)).unwrap();
+    let errs_wf = ctx.take_errors();
+    eprintln!("wavefront GPU errors: {errs_wf:?}");
+
+    let mut mk = pollster::block_on(glint_gpu::PathTracer::new(
+        &ctx,
+        &scene,
+        settings,
+        PathTracerOptions {
+            wavefront: false,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    mk.render_samples(&ctx, 4);
+    let b = pollster::block_on(mk.read_image(&ctx)).unwrap();
+    let errs_mk = ctx.take_errors();
+    eprintln!("megakernel GPU errors: {errs_mk:?}");
+
+    let worst = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("wavefront vs megakernel: worst |difference| {worst:e}");
+    assert!(errs_wf.is_empty() && errs_mk.is_empty(), "GPU errors");
+    assert!(worst < 1e-4, "wavefront differs from megakernel by {worst}");
 }

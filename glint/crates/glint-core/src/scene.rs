@@ -64,6 +64,8 @@ pub struct Triangle {
     pub n: Option<[Vec3; 3]>,
     /// Per-vertex texture coordinates; `None` if the triangle is untextured.
     pub uv: Option<[[f32; 2]; 3]>,
+    /// Per-vertex tangents (xyz, handedness w); `None` to derive them from the UVs.
+    pub tan: Option<[[f32; 4]; 3]>,
 }
 
 /// A sphere referencing a [`Material`] by index.
@@ -299,12 +301,14 @@ impl Scene {
     /// side `cross(b-a, c-a)` points to.
     pub fn add_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, material: u32) {
         self.triangles.push(Triangle {
+            tan: None,
             n: None,
             uv: None,
             v: [a, b, c],
             material,
         });
         self.triangles.push(Triangle {
+            tan: None,
             n: None,
             uv: None,
             v: [a, c, d],
@@ -510,6 +514,7 @@ impl Scene {
             let c = [0, 1, 2].map(|_| next() * 10.0 - 5.0);
             let v = [0, 1, 2].map(|_| add(c, [0, 1, 2].map(|_| next() * 1.2 - 0.6)));
             s.triangles.push(Triangle {
+                tan: None,
                 n: None,
                 uv: None,
                 v,
@@ -622,6 +627,7 @@ impl Scene {
                         u: uv[0],
                         v: [uv[1], 0.0],
                         _p: [0.0; 2],
+                        tan: t.tan.map_or([0.0; 4], |tn| tn[k]),
                     });
                 }
             }

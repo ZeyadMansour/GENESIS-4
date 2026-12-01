@@ -54,3 +54,95 @@ fn framed_helmet_has_a_single_overhead_emitter() {
     );
     assert!(gpu.light_area > 0.0);
 }
+
+/// Sponza (Khronos sample): 25 materials, textured with base colour and
+/// metallic-roughness maps, one mesh. Skipped unless the assets are fetched.
+#[test]
+fn sponza_loads_with_textures() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/assets/Sponza/Sponza.gltf");
+    if !p.exists() {
+        assert!(
+            std::env::var("GLINT_REQUIRE_ASSETS").as_deref() != Ok("1"),
+            "GLINT_REQUIRE_ASSETS=1 but Sponza is missing"
+        );
+        eprintln!("skipping: run tests/scripts/fetch_assets.sh");
+        return;
+    }
+    let g = glint_io::gltf::load(&p).unwrap();
+    eprintln!(
+        "Sponza: {} triangles, {} materials, {} base / {} metallic-roughness / {} normal textures",
+        g.scene.triangles.len(),
+        g.scene.materials.len(),
+        g.scene.base_textures.len(),
+        g.scene.mr_textures.len(),
+        g.scene.normal_textures.len()
+    );
+    assert!(
+        g.scene.triangles.len() > 200_000,
+        "triangles {}",
+        g.scene.triangles.len()
+    );
+    assert!(
+        g.scene.base_textures.len() >= 20,
+        "base textures {}",
+        g.scene.base_textures.len()
+    );
+    assert!(g.scene.materials.iter().any(|m| m.base_tex.is_some()));
+    // Sponza supplies TANGENT: the per-vertex tangent path runs on real geometry.
+    assert!(g.scene.triangles.iter().any(|t| t.tan.is_some()));
+}
+
+/// Minimal glTF with one emissive triangle and KHR_materials_emissive_strength.
+/// The triangle's geometry lives in a base64 data URI.
+#[test]
+fn emissive_strength_extension_scales_emission() {
+    let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let bytes: Vec<u8> = positions.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let uri = format!("data:application/octet-stream;base64,{}", base64(&bytes));
+    let doc = format!(
+        r#"{{
+  "asset": {{"version": "2.0"}},
+  "extensionsUsed": ["KHR_materials_emissive_strength"],
+  "scene": 0,
+  "scenes": [{{"nodes": [0]}}],
+  "nodes": [{{"mesh": 0}}],
+  "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "material": 0}}]}}],
+  "materials": [{{
+    "emissiveFactor": [1.0, 0.5, 0.0],
+    "extensions": {{"KHR_materials_emissive_strength": {{"emissiveStrength": 4.0}}}}
+  }}],
+  "accessors": [{{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                  "min": [0, 0, 0], "max": [1, 1, 0]}}],
+  "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}],
+  "buffers": [{{"byteLength": 36, "uri": "{uri}"}}]
+}}"#
+    );
+    let dir = std::env::temp_dir().join("glint-emissive-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("emissive.gltf");
+    std::fs::write(&path, doc).unwrap();
+    let g = glint_io::gltf::load(&path).unwrap();
+    let e = g.scene.materials[0].emission;
+    assert!(
+        (e[0] - 4.0).abs() < 1e-6 && (e[1] - 2.0).abs() < 1e-6 && e[2].abs() < 1e-6,
+        "{e:?}"
+    );
+}
+
+/// Standard base64 (RFC 4648), for the embedded test buffer.
+fn base64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(T[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}

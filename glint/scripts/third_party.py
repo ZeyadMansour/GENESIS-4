@@ -17,7 +17,12 @@ NPM = {"vite": "MIT", "typescript": "Apache-2.0", "@webgpu/types": "BSD-3-Clause
 
 
 # Python reference-image tooling (tests/scripts/render_mitsuba.py), dev only.
-PYTHON = {"mitsuba (reference renderer)": "BSD-3-Clause", "numpy": "BSD-3-Clause"}
+PYTHON = {
+    "mitsuba (reference renderer)": "BSD-3-Clause",
+    "numpy": "BSD-3-Clause",
+    "flip-evaluator (NVIDIA FLIP, perceptual metric)": "BSD-3-Clause",
+    "pillow (PNG output of tooling)": "MIT-CMU",
+}
 
 
 def licenses_ok(expr: str) -> bool:

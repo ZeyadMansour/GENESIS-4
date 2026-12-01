@@ -31,6 +31,10 @@ pub struct PathTracerOptions {
     pub use_bvh: bool,
     /// Generate mip chains for material textures and sample them (trilinear).
     pub mipmaps: bool,
+    /// Run the wavefront kernel (queues, compaction, indirect dispatch) instead of the
+    /// megakernel. Off by default: on the software adapter the megakernel is faster
+    /// (BENCHMARKS in docs/benchmarks.md); the choice must be re-measured on hardware.
+    pub wavefront: bool,
     /// Present with the ACES filmic curve instead of clamping (display path only).
     pub present_aces: bool,
     /// Owen-scrambled Sobol sample sequence (default); off gives hash randomness.
@@ -52,6 +56,7 @@ impl Default for PathTracerOptions {
             use_bvh: true,
             use_nee: true,
             mipmaps: true,
+            wavefront: false,
             use_sobol: true,
             present_aces: false,
             tile_size: DEFAULT_TILE_SIZE_PX,
@@ -73,6 +78,7 @@ pub struct PathTracer {
     pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
     present: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
+    wavefront: Option<crate::wavefront::Wavefront>,
 }
 
 /// Storage buffer from a slice; an empty slice becomes one zeroed element
@@ -225,7 +231,6 @@ impl PathTracer {
                 "accumulation buffer of {accum_size} bytes exceeds maxStorageBufferBindingSize"
             )));
         }
-
         let gpu = scene.to_gpu();
         let camera: CameraUniforms = scene
             .camera
@@ -487,6 +492,38 @@ impl PathTracer {
             ],
         });
 
+        // Wavefront passes need more storage buffers than the megakernel: use them only
+        // where the adapter allows it (WebGPU baseline is 8; the wavefront needs 11).
+        let wavefront = if opts.wavefront
+            && ctx.caps.limits.max_storage_buffers_per_shader_stage
+                >= crate::wavefront::REQUIRED_STORAGE_BUFFERS
+        {
+            let shared = crate::wavefront::SharedResources {
+                nodes: &nodes,
+                triangles: &tris,
+                aux: &aux,
+                materials: &mats,
+                accum: &accum,
+                emitters: &emitters,
+                vattr: &vattrs,
+                env: &env_buf,
+                camera: &camera_buf,
+                sobol: &sobol_buf,
+                ms: &ms_buf,
+                base_tex: &base_tex,
+                mr_tex: &mr_tex,
+                normal_tex: &normal_tex,
+                emissive_tex: &emissive_tex,
+                sampler: &sampler,
+            };
+            Some(
+                crate::wavefront::Wavefront::new(ctx, &shared, settings.pixel_count(), &defines)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
         let present = match opts.present_format {
             None => None,
             Some(format) => Some(
@@ -507,6 +544,7 @@ impl PathTracer {
             pipeline,
             bind_group,
             present,
+            wavefront,
         })
     }
 
@@ -607,7 +645,25 @@ impl PathTracer {
         }
     }
 
+    /// Whether samples are computed by the wavefront kernel (otherwise the megakernel).
+    pub fn uses_wavefront(&self) -> bool {
+        self.wavefront.is_some()
+    }
+
     fn render_one_sample(&mut self, ctx: &GpuContext) {
+        if let Some(wf) = &self.wavefront {
+            let params = PathParams {
+                frame_index: self.frame_index,
+                tile_x: 0,
+                tile_y: 0,
+                tile_w: self.settings.width,
+                tile_h: self.settings.height,
+                ..self.base_params
+            };
+            wf.render_sample(ctx, &params);
+            self.frame_index += 1;
+            return;
+        }
         let mut bytes = vec![0u8; self.stride * self.tiles.len()];
         for (i, &(x, y, w, h)) in self.tiles.iter().enumerate() {
             let p = PathParams {

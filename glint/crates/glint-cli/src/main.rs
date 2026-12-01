@@ -26,7 +26,7 @@ use glint_gpu::{
 
 const USAGE: &str = "usage: glint <info|selftest|hello|render|compare|scene-dump> [options]\n\
   render:   --scene cornell|furnace|furnace-0.5|furnace-inside (default cornell)\n\
-            --width W --height H --spp N --bounces N --tile T --brute --no-nee\n\
+            --width W --height H --spp N --bounces N --tile T --brute --no-nee --wavefront\n\
             --gltf FILE (glTF scene, framed with an overhead light; --light L --env E)\n\
             --tonemap clamp|aces\n\
             --hdri FILE.hdr (equirectangular environment, importance sampled) | --sky\n\
@@ -168,6 +168,19 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     (name, scene)
                 }
             };
+            if let Some(spec) = args.opt("--cam") {
+                // "ex,ey,ez:tx,ty,tz" overrides the framed camera (vertical fov kept).
+                let nums: Vec<f32> = spec
+                    .split([',', ':'])
+                    .map(|v| v.trim().parse::<f32>())
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| format!("--cam expects ex,ey,ez:tx,ty,tz, got '{spec}'"))?;
+                if nums.len() != 6 {
+                    return Err(format!("--cam expects six numbers, got {}", nums.len()));
+                }
+                scene.camera.origin = [nums[0], nums[1], nums[2]];
+                scene.camera.target = [nums[3], nums[4], nums[5]];
+            }
             if let Some(path) = args.opt("--hdri") {
                 scene.envmap = Some(glint_io::hdr::read_hdr(path).map_err(|e| e.to_string())?);
             } else if args.has("--sky") {
@@ -196,6 +209,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 max_bounces: args.get("--bounces", DEFAULT_MAX_BOUNCES)?,
                 use_bvh: !args.has("--brute"),
                 use_nee: !args.has("--no-nee"),
+                wavefront: args.has("--wavefront"),
                 tile_size: args.get("--tile", glint_core::settings::DEFAULT_TILE_SIZE_PX)?,
                 ..Default::default()
             };
@@ -208,7 +222,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             let img = pt.read_image(&ctx).await.map_err(|e| e.to_string())?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
             println!(
-                "{name}: {}x{} @ {spp} spp, {} tiles/sample, {} in {ms:.0} ms on {} ({})",
+                "{name}: {}x{} @ {spp} spp, {} tiles/sample, {} rendered in {ms:.0} ms on {} ({})",
                 settings.width,
                 settings.height,
                 pt.tile_count(),
@@ -217,9 +231,10 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 ctx.caps.backend
             );
             if let Some(path) = args.opt("--out") {
+                let exposure: f32 = args.get("--exposure", 1.0)?;
                 let accum: Vec<[f32; 4]> = img
                     .chunks_exact(3)
-                    .map(|p| [p[0], p[1], p[2], 1.0])
+                    .map(|p| [p[0] * exposure, p[1] * exposure, p[2] * exposure, 1.0])
                     .collect();
                 let rgba = glint_io::resolve_accum_to_srgb8_with(&accum, tonemap);
                 glint_io::write_png_rgba8(path, settings.width, settings.height, &rgba)
