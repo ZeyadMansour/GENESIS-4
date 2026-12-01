@@ -63,6 +63,24 @@ impl Args {
     }
 }
 
+/// Applies `--conductor R`: every material becomes a metal with roughness R
+/// (metallic 1, albedo as F0). Used for the Mitsuba conductor comparison.
+fn apply_conductor(args: &Args, materials: &mut [glint_core::Material]) -> Result<(), String> {
+    let Some(v) = args.opt("--conductor") else {
+        return Ok(());
+    };
+    let r: f32 = v
+        .parse()
+        .map_err(|_| "--conductor expects a roughness in [0, 1]".to_string())?;
+    for m in materials.iter_mut() {
+        m.metallic = 1.0;
+        m.roughness = r;
+        // Constant factors only: texture-driven metallic/roughness would differ from Mitsuba's constant metal.
+        m.mr_tex = None;
+    }
+    Ok(())
+}
+
 /// Applies `--cam ex,ey,ez:tx,ty,tz` (vertical fov kept) to a framed camera.
 fn apply_cam_override(args: &Args, camera: &mut glint_core::Camera) -> Result<(), String> {
     let Some(spec) = args.opt("--cam") else {
@@ -204,6 +222,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     m.base_tex = None;
                 }
             }
+            apply_conductor(args, &mut scene.materials)?;
             apply_cam_override(args, &mut scene.camera)?;
             if let Some(path) = args.opt("--hdri") {
                 scene.envmap = Some(glint_io::hdr::read_hdr(path).map_err(|e| e.to_string())?);
@@ -315,6 +334,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             let mut g = glint_io::gltf::load(path).map_err(|e| e.to_string())?;
             g.frame(args.get("--light", 4.0)?, args.get("--env", 0.05)?);
             // Same camera as the Glint render, so the two references see one view.
+            apply_conductor(args, &mut g.scene.materials)?;
             apply_cam_override(args, &mut g.scene.camera)?;
             if args.has("--diffuse-only") {
                 for m in g.scene.materials.iter_mut() {

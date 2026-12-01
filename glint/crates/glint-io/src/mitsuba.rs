@@ -111,8 +111,9 @@ pub fn export(
             .as_ref()
             .map_or("null".to_string(), |f| format!("\"{f}\""));
         json_mats.push(format!(
-            "{{\"index\":{m},\"obj\":\"{file}\",\"albedo\":[{:?},{:?},{:?}],\"base_texture\":{base},\"emission\":[{:?},{:?},{:?}]}}",
-            mat.albedo[0], mat.albedo[1], mat.albedo[2], mat.emission[0], mat.emission[1], mat.emission[2]
+            "{{\"index\":{m},\"obj\":\"{file}\",\"albedo\":[{:?},{:?},{:?}],\"base_texture\":{base},\"emission\":[{:?},{:?},{:?}],\"metallic\":{:?},\"roughness\":{:?},\"specular\":{:?}}}",
+            mat.albedo[0], mat.albedo[1], mat.albedo[2], mat.emission[0], mat.emission[1], mat.emission[2],
+            mat.metallic, mat.roughness, mat.specular
         ));
     }
     let cam = &scene.camera;

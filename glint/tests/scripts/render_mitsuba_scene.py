@@ -47,13 +47,25 @@ def main():
             }
         else:
             tex = {"type": "rgb", "value": m["albedo"]}
+        if m.get("metallic", 0.0) > 0.0:
+            # Metal: Mitsuba's principled BSDF (GGX, alpha = roughness^2, base colour as F0),
+            # matching Glint's metallic path. The roughness and metallic factors are constant.
+            material = {
+                "type": "principled",
+                "base_color": tex,
+                "roughness": m["roughness"],
+                "metallic": m["metallic"],
+                "specular": m.get("specular", 0.5),
+            }
+        else:
+            material = {"type": "diffuse", "reflectance": tex}
         shapes[f"m{m['index']}"] = {
             "type": "obj",
             "filename": os.path.join(export_dir, m["obj"]),
             "face_normals": False,
             "bsdf": {
                 "type": "twosided",
-                "material": {"type": "diffuse", "reflectance": tex},
+                "material": material,
             },
         }
     scene = mi.load_dict(
