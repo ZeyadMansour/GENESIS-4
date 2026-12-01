@@ -376,15 +376,12 @@ mod web {
             ])
         }
 
-        /// Time one sample pass by pass (wavefront mode, 3). Returns one line per
-        /// pass: "<label> <ms> ms". Needs timestamp-query support.
+        /// Time one sample pass by pass: wavefront passes in mode 3, one pass per
+        /// tile in the megakernel modes. Returns one line per pass: "<label> <ms> ms".
+        /// Needs timestamp-query support.
         #[wasm_bindgen(js_name = timeSample)]
         pub async fn time_sample(&mut self) -> Result<String, JsError> {
-            let rows = self
-                .renderer
-                .time_wavefront_sample(&self.ctx)
-                .await
-                .map_err(js_err)?;
+            let rows = self.renderer.time_sample(&self.ctx).await.map_err(js_err)?;
             Ok(rows
                 .iter()
                 .map(|(name, ms)| format!("{name} {ms:.4} ms"))

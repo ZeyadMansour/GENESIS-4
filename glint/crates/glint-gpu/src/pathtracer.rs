@@ -756,6 +756,64 @@ impl PathTracer {
         Ok(bytemuck::cast_slice(&bytes).to_vec())
     }
 
+    /// Time one sample of the megakernel: one timed pass per tile. All tiles go
+    /// in one submission here (the untimed path submits per tile), so the numbers
+    /// are GPU pass times, not submission costs.
+    pub async fn time_megakernel_sample(
+        &mut self,
+        ctx: &GpuContext,
+    ) -> Result<Vec<(String, f64)>, GpuError> {
+        let n = self.tiles.len() as u32;
+        let timing = crate::timing::PassTiming::new(ctx, n)?;
+        let mut bytes = vec![0u8; self.stride * self.tiles.len()];
+        for (i, &(x, y, w, h)) in self.tiles.iter().enumerate() {
+            let p = PathParams {
+                frame_index: self.frame_index,
+                tile_x: x,
+                tile_y: y,
+                tile_w: w,
+                tile_h: h,
+                ..self.base_params
+            };
+            let o = i * self.stride;
+            bytes[o..o + std::mem::size_of::<PathParams>()].copy_from_slice(bytemuck::bytes_of(&p));
+        }
+        ctx.queue.write_buffer(&self.params_buf, 0, &bytes);
+        let g = glint_core::settings::IMAGE_WORKGROUP_SIZE;
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("megakernel-timed"),
+            });
+        for (i, &(_, _, w, h)) in self.tiles.iter().enumerate() {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pathtrace-tile-timed"),
+                timestamp_writes: Some(timing.writes(i as u32)),
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[(i * self.stride) as u32]);
+            pass.dispatch_workgroups(w.div_ceil(g), h.div_ceil(g), 1);
+        }
+        timing.resolve(&mut enc, n);
+        ctx.queue.submit([enc.finish()]);
+        self.frame_index += 1;
+        let ms = timing.read_ms(ctx, n).await?;
+        Ok(ms
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| (format!("tile {i}"), m))
+            .collect())
+    }
+
+    /// Time one sample in whichever mode is active (wavefront passes or megakernel tiles).
+    pub async fn time_sample(&mut self, ctx: &GpuContext) -> Result<Vec<(String, f64)>, GpuError> {
+        if self.wavefront.is_some() {
+            self.time_wavefront_sample(ctx).await
+        } else {
+            self.time_megakernel_sample(ctx).await
+        }
+    }
+
     /// Time one wavefront sample pass by pass. Returns `(pass label, ms)` for
     /// each pass in order. Only valid in wavefront mode.
     pub async fn time_wavefront_sample(
