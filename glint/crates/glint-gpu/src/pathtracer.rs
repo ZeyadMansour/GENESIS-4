@@ -239,6 +239,12 @@ impl PathTracer {
             gpu.normal_layers,
             &gpu.normal_pixels,
         );
+        // Multiple-scattering compensation tables (glint-core/src/ms.rs).
+        let ms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("ms-table"),
+            contents: bytemuck::cast_slice(&glint_core::ms::table().to_vec4()),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material-sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -315,6 +321,7 @@ impl PathTracer {
                 texture_entry(9),
                 texture_entry(10),
                 texture_entry(12),
+                bgl_entry(13, wgpu::BufferBindingType::Uniform, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 11,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -389,6 +396,10 @@ impl PathTracer {
                 wgpu::BindGroupEntry {
                     binding: 12,
                     resource: wgpu::BindingResource::TextureView(&normal_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: ms_buf.as_entire_binding(),
                 },
             ],
         });

@@ -16,6 +16,7 @@ pub mod hash;
 pub mod intersect;
 pub mod math;
 pub mod metrics;
+pub mod ms;
 pub mod scene;
 pub mod settings;
 

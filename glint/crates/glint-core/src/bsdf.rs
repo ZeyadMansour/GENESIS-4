@@ -15,9 +15,9 @@
 //!   `pdf = p_spec·pdf_s + (1-p_spec)·pdf_d` is the exact density of that strategy,
 //!   so the estimator `f·cos/pdf` stays unbiased and MIS weights are consistent.
 //!
-//! Not yet implemented: multiple-scattering energy compensation (Kulla & Conty
-//! 2017). Rough conductors therefore lose the energy that single-scattering GGX
-//! drops; the loss matches Mitsuba's `roughconductor` (see tests).
+//! Multiple-scattering energy compensation (Kulla & Conty 2017) is included in
+//! [`Bsdf::eval`]; [`Bsdf::eval_base`] is the single-scattering model that Mitsuba's
+//! `roughconductor` implements, kept for the cross-check tests.
 //!
 //! References: B. Walter et al., "Microfacet Models for Refraction through Rough
 //! Surfaces", EGSR 2007 (GGX, Smith Λ); E. Heitz, "Sampling the GGX Distribution
@@ -133,19 +133,54 @@ impl Bsdf {
 
     /// Probability of choosing the specular lobe.
     pub fn p_spec(&self) -> f32 {
-        (self.metallic + (1.0 - self.metallic) * 0.5 * self.specular)
+        // Conductors sample both lobes equally, so the cosine lobe (which carries the
+        // multiple-scattering term) is always reachable.
+        (0.5 * (self.metallic + (1.0 - self.metallic) * self.specular))
             .clamp(0.0, MAX_SPEC_PROBABILITY)
     }
 
     /// `f(wo, wi)` in the local frame.
     pub fn eval(&self, wo: Vec3, wi: Vec3) -> Vec3 {
+        let base = self.eval_base(wo, wi);
+        if wo[2] <= 0.0 || wi[2] <= 0.0 {
+            return base;
+        }
+        // Kulla & Conty (2017): the single-scattering lobe loses (1 - E) of its energy;
+        // the multiple-scattering term returns it with the cosine-weighted mean
+        // Fresnel F̄ = F0 + (1 - F0)/21, scaled by (1 - E(μo))(1 - E(μi)) / (π(1 - Ē)).
+        // Zero for dielectrics without specular (F0 = 0).
+        let t = crate::ms::table();
+        let (r, eo, ei) = (
+            self.roughness,
+            t.lookup_e(wo[2], self.roughness),
+            t.lookup_e(wi[2], self.roughness),
+        );
+        let eavg = t.lookup_eavg(r);
+        let f0 = self.f0();
+        let mut out = base;
+        let denom = PI * (1.0 - eavg).max(1e-4);
+        for c in 0..3 {
+            let fbar = if f0[c] > 0.0 {
+                f0[c] + (1.0 - f0[c]) / 21.0
+            } else {
+                0.0
+            };
+            out[c] += fbar * (1.0 - eo) * (1.0 - ei) / denom;
+        }
+        out
+    }
+
+    /// Single-scattering GGX + Lambert, without energy compensation (the model
+    /// Mitsuba 3's `roughconductor` implements; used for cross-checks).
+    pub fn eval_base(&self, wo: Vec3, wi: Vec3) -> Vec3 {
         if wo[2] <= 0.0 || wi[2] <= 0.0 {
             return [0.0; 3];
         }
-        // Dielectric Fresnel scaled by `specular`, so specular = 0 is exact Lambert.
+        let f0d = [0.08 * self.specular; 3];
         let fd = |c: f32| 1.0 - self.specular * fresnel([0.08; 3], 1.0, c)[0];
         let couple = fd(wo[2]) * fd(wi[2]);
         let diffuse = (1.0 - self.metallic) / PI * couple;
+        let _ = f0d;
         let h = normalize(add(wo, wi));
         let a = self.alpha();
         let d = ggx_d(h[2], a);
@@ -174,6 +209,19 @@ impl Bsdf {
     /// Sample an incident direction. `None` when the sample is reflected below
     /// the horizon; the caller then terminates the path.
     pub fn sample(&self, wo: Vec3, u1: f32, u2: f32, uc: f32) -> Option<BsdfSample> {
+        self.sample_with(wo, u1, u2, uc, true)
+    }
+
+    /// As [`Bsdf::sample`]; `compensated = false` evaluates the base model (used
+    /// to build the compensation tables themselves).
+    pub fn sample_with(
+        &self,
+        wo: Vec3,
+        u1: f32,
+        u2: f32,
+        uc: f32,
+        compensated: bool,
+    ) -> Option<BsdfSample> {
         if wo[2] <= 0.0 {
             return None;
         }
@@ -189,7 +237,11 @@ impl Bsdf {
         let pdf = self.pdf(wo, wi);
         (pdf > 0.0).then(|| BsdfSample {
             wi,
-            f: self.eval(wo, wi),
+            f: if compensated {
+                self.eval(wo, wi)
+            } else {
+                self.eval_base(wo, wi)
+            },
             pdf,
         })
     }
@@ -381,21 +433,60 @@ mod tests {
     /// roughness 1.0 (alpha 1.0) → 0.3115, roughness √0.5 (alpha 0.5) → 0.6960.
     #[test]
     fn ggx_albedo_matches_mitsuba() {
+        // Quadrature of the base (single-scattering) model over the upper hemisphere.
+        fn e_base(m: &Bsdf, mu: f32) -> f64 {
+            let wo = [(1.0 - mu * mu).sqrt(), 0.0, mu];
+            let n = 400;
+            let mut q = 0.0f64;
+            for i in 0..n {
+                for j in 0..n {
+                    let z = (i as f32 + 0.5) / n as f32;
+                    let phi = 2.0 * PI * (j as f32 + 0.5) / n as f32;
+                    let r = (1.0 - z * z).sqrt();
+                    q += (m.eval_base(wo, [r * phi.cos(), r * phi.sin(), z])[0] * z) as f64;
+                }
+            }
+            q / (n * n) as f64 * 2.0 * PI as f64
+        }
         let cases = [
             (1.0f32, 0.3115f64),
             (std::f32::consts::FRAC_1_SQRT_2, 0.6960),
         ];
         for (roughness, reference) in cases {
-            let e = albedo(&mat(1.0, 1.0, roughness, 0.0), 1.0);
+            let e = e_base(&mat(1.0, 1.0, roughness, 0.0), 1.0);
             assert!(
                 (e - reference).abs() < 0.02,
                 "roughness {roughness}: E = {e}, Mitsuba {reference}"
             );
         }
-        let smooth = albedo(&mat(1.0, 1.0, 0.05, 0.0), 1.0);
+        // A near-smooth lobe is a spike a uniform grid cannot integrate: sample it instead.
+        let smooth = {
+            let m = mat(1.0, 1.0, 0.05, 0.0);
+            let wo = [0.0, 0.0, 1.0];
+            let (mut e, n, k) = (0.0f64, 300, 16);
+            for (u1, u2) in grid(n) {
+                for j in 0..k {
+                    let uc = (j as f32 + 0.5) / k as f32;
+                    if let Some(s) = m.sample_with(wo, u1, u2, uc, false) {
+                        e += (s.f[0] * s.wi[2] / s.pdf) as f64;
+                    }
+                }
+            }
+            e / (k * n * n) as f64
+        };
         assert!(
             smooth > 0.99,
             "near-smooth conductor should be lossless: {smooth}"
         );
+    }
+
+    /// With Kulla–Conty compensation the rough conductor conserves energy: the
+    /// white furnace holds for rough metals, not only for diffuse surfaces.
+    #[test]
+    fn compensated_rough_conductor_is_white() {
+        for &mu in &[1.0f32, 0.5, 0.2] {
+            let e = albedo(&mat(1.0, 1.0, 1.0, 0.0), mu);
+            assert!((e - 1.0).abs() < 0.03, "mu {mu}: compensated albedo {e}");
+        }
     }
 }

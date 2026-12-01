@@ -111,6 +111,8 @@ const FLAG_NEE: u32 = 2u;
 @group(0) @binding(10) var mr_tex: texture_2d_array<f32>;
 @group(0) @binding(11) var tex_sampler: sampler;
 @group(0) @binding(12) var normal_tex: texture_2d_array<f32>;
+// Multiple-scattering tables (glint-core/src/ms.rs), 1056 floats in vec4 entries.
+@group(0) @binding(13) var<uniform> ms_table: array<vec4<f32>, 264>;
 
 struct Hit {
     t: f32,

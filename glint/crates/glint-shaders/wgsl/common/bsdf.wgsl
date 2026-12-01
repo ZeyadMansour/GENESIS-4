@@ -1,17 +1,23 @@
 // common/bsdf.wgsl
-// Principled BSDF: Lambert + GGX specular with visible-normal sampling.
-// CPU reference and the model description: glint-core/src/bsdf.rs (tests there
-// cross-check GGX albedo against Mitsuba 3 and enforce energy/reciprocity).
+// Principled BSDF: Lambert + GGX (visible-normal sampling) + Kulla-Conty
+// multiple-scattering compensation. CPU reference: glint-core/src/bsdf.rs
+// (tests there cross-check GGX albedo against Mitsuba 3 and enforce energy and
+// reciprocity). The compensation table is glint-core/src/ms.rs, uploaded as the
+// uniform `ms_table` (declared in common/trace.wgsl): E(mu, r) for r-major rows of
+// MS_RES entries, then Ebar(r) for each row.
 //
 // Inputs: GpuMaterial (declared in common/trace.wgsl); directions in the local
 //   shading frame, z = shading normal, wo.z > 0.
 // Outputs: f(wo, wi), pdf(wo, wi) and sampled directions. Invariant: `pdf` is the
 //   exact solid-angle density of `bsdf_sample`, so MIS weights are consistent.
-// Sources: Walter et al. 2007 (GGX); Heitz 2018 (VNDF); Schlick 1994; Burley 2012.
+// Sources: Walter et al. 2007 (GGX); Heitz 2018 (VNDF); Schlick 1994; Burley 2012;
+//   Kulla & Conty 2017 (energy compensation).
 
 const BSDF_PI: f32 = 3.14159265358979;
 const BSDF_MIN_ALPHA: f32 = 1e-3;
 const BSDF_MAX_SPEC_PROB: f32 = 0.99;
+const MS_RES: u32 = 32u;
+const MS_EAVG_BASE: u32 = 1024u;
 
 struct BsdfSample {
     wi: vec3<f32>,
@@ -29,8 +35,14 @@ fn bsdf_f0(m: GpuMaterial) -> vec3<f32> {
     return mix(vec3<f32>(d), m.albedo, m.metallic);
 }
 
+fn bsdf_f90(m: GpuMaterial) -> f32 {
+    return m.metallic + (1.0 - m.metallic) * m.specular;
+}
+
+// Conductors sample both lobes equally, so the cosine lobe (which carries the
+// multiple-scattering term) is always reachable.
 fn bsdf_p_spec(m: GpuMaterial) -> f32 {
-    return clamp(m.metallic + (1.0 - m.metallic) * 0.5 * m.specular, 0.0, BSDF_MAX_SPEC_PROB);
+    return clamp(0.5 * (m.metallic + (1.0 - m.metallic) * m.specular), 0.0, BSDF_MAX_SPEC_PROB);
 }
 
 // Schlick Fresnel F0 + (F90 - F0)(1 - c)^5; exactly zero when F0 = F90 = 0.
@@ -38,11 +50,6 @@ fn fresnel_vec(f0: vec3<f32>, f90: f32, c: f32) -> vec3<f32> {
     let m = clamp(1.0 - c, 0.0, 1.0);
     let m5 = m * m * m * m * m;
     return f0 + (vec3<f32>(f90) - f0) * m5;
-}
-
-// Grazing reflectance: specular for dielectrics, 1 for conductors.
-fn bsdf_f90(m: GpuMaterial) -> f32 {
-    return m.metallic + (1.0 - m.metallic) * m.specular;
 }
 
 fn ggx_d(h_z: f32, alpha: f32) -> f32 {
@@ -81,18 +88,40 @@ fn sample_vndf(wo: vec3<f32>, alpha: f32, u1: f32, u2: f32) -> vec3<f32> {
     return normalize(vec3<f32>(alpha * nh.x, alpha * nh.y, max(0.0, nh.z)));
 }
 
-// Dielectric Fresnel scaled by `specular`: specular = 0 gives exact Lambert.
-fn bsdf_diffuse_couple(m: GpuMaterial, wo_z: f32, wi_z: f32) -> f32 {
-    let fo = 1.0 - m.specular * fresnel_vec(vec3<f32>(0.08), 1.0, wo_z).x;
-    let fi = 1.0 - m.specular * fresnel_vec(vec3<f32>(0.08), 1.0, wi_z).x;
-    return fo * fi;
+// Compensation-table lookups (bilinear); see the header for the layout.
+fn ms_at(i: u32) -> f32 {
+    return ms_table[i >> 2u][i & 3u];
 }
 
-fn bsdf_eval(m: GpuMaterial, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+fn ms_lookup_e(mu: f32, roughness: f32) -> f32 {
+    let tx = clamp(mu, 0.0, 1.0) * f32(MS_RES - 1u);
+    let ty = clamp(roughness, 0.0, 1.0) * f32(MS_RES - 1u);
+    let x = min(u32(floor(tx)), MS_RES - 2u);
+    let y = min(u32(floor(ty)), MS_RES - 2u);
+    let fx = tx - f32(x);
+    let fy = ty - f32(y);
+    let top = ms_at(y * MS_RES + x) * (1.0 - fx) + ms_at(y * MS_RES + x + 1u) * fx;
+    let bot = ms_at((y + 1u) * MS_RES + x) * (1.0 - fx) + ms_at((y + 1u) * MS_RES + x + 1u) * fx;
+    return top * (1.0 - fy) + bot * fy;
+}
+
+fn ms_lookup_eavg(roughness: f32) -> f32 {
+    let t = clamp(roughness, 0.0, 1.0) * f32(MS_RES - 1u);
+    let y = min(u32(floor(t)), MS_RES - 2u);
+    let f = t - f32(y);
+    return ms_at(MS_EAVG_BASE + y) * (1.0 - f) + ms_at(MS_EAVG_BASE + y + 1u) * f;
+}
+
+// Single-scattering GGX + Lambert (the model of Mitsuba's roughconductor).
+fn bsdf_eval_base(m: GpuMaterial, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     if (wo.z <= 0.0 || wi.z <= 0.0) {
         return vec3<f32>(0.0);
     }
-    let diffuse = (1.0 - m.metallic) / BSDF_PI * bsdf_diffuse_couple(m, wo.z, wi.z);
+    let fd = vec2<f32>(
+        1.0 - m.specular * fresnel_vec(vec3<f32>(0.08), 1.0, wo.z).x,
+        1.0 - m.specular * fresnel_vec(vec3<f32>(0.08), 1.0, wi.z).x,
+    );
+    let diffuse = (1.0 - m.metallic) / BSDF_PI * fd.x * fd.y;
     let h = normalize(wo + wi);
     let a = bsdf_alpha(m);
     let d = ggx_d(h.z, a);
@@ -100,6 +129,22 @@ fn bsdf_eval(m: GpuMaterial, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     let fr = fresnel_vec(bsdf_f0(m), bsdf_f90(m), dot(wo, h));
     let spec = d * g2 / (4.0 * wo.z * wi.z);
     return diffuse * m.albedo + spec * fr;
+}
+
+// Base model plus the Kulla-Conty multiple-scattering term:
+//   f_ms = F̄ (1 - E(μo)) (1 - E(μi)) / (π (1 - Ē(r))), F̄ = F0 + (1 - F0)/21 (0 if F0 = 0).
+fn bsdf_eval(m: GpuMaterial, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
+    let base = bsdf_eval_base(m, wo, wi);
+    if (wo.z <= 0.0 || wi.z <= 0.0) {
+        return base;
+    }
+    let r = m.roughness;
+    let eo = ms_lookup_e(wo.z, r);
+    let ei = ms_lookup_e(wi.z, r);
+    let denom = BSDF_PI * max(1.0 - ms_lookup_eavg(r), 1e-4);
+    let f0 = bsdf_f0(m);
+    let fbar = select(vec3<f32>(0.0), f0 + (vec3<f32>(1.0) - f0) / 21.0, f0 > vec3<f32>(0.0));
+    return base + fbar * (1.0 - eo) * (1.0 - ei) / denom;
 }
 
 fn bsdf_pdf(m: GpuMaterial, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
