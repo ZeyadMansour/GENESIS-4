@@ -1,7 +1,7 @@
 // Browser smoke test: serves web/dist, opens it in headless Chromium with
 // WebGPU enabled, and asserts that
 //   1. the GPU hash self-test is bit-exact with the CPU reference,
-//   2. the progressive render accumulates the triangle (checked by reading
+//   2. the progressive render accumulates the Cornell box (checked by reading
 //      back the accumulation buffer: headless Chromium + SwiftShader does not
 //      composite WebGPU canvases, so canvas pixels read as 0 even for a plain
 //      clear — see docs/web.md),
@@ -53,24 +53,32 @@ try {
   console.log(r.capabilities ?? r.error);
   check(r.passed === true && r.mismatches === 0, `GPU hash self-test bit-exact (mismatches=${r.mismatches})`);
 
-  await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 32, null, { timeout: 30000 });
+  await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 8, null, { timeout: 120000 });
+  // Cornell box probes: mean linear RGB over regions (single pixels are too
+  // noisy at a few spp without next-event estimation).
   const probe = () => page.evaluate(async () => {
     const c = document.getElementById('view');
-    const centre = await window.glint.readPixel(c.width / 2, c.height / 2);
-    const corner = await window.glint.readPixel(2, 2);
-    return { centre, corner };
+    const r = (fx, fy, fw, fh) => window.glint.readRegionMean(
+      Math.floor(c.width * fx), Math.floor(c.height * fy), Math.floor(c.width * fw), Math.floor(c.height * fh));
+    return {
+      red: await r(0.04, 0.25, 0.1, 0.5),
+      green: await r(0.86, 0.25, 0.1, 0.5),
+      light: await r(0.45, 0.13, 0.1, 0.02),
+      samples: window.glint.samples,
+    };
   });
-  const lum = (p) => p.rgb[0] + p.rgb[1] + p.rgb[2];
   const px = await probe();
-  check(px.centre.samples >= 32, `accumulated ${px.centre.samples} samples`);
-  check(lum(px.centre) > 1.0, `triangle at centre, linear rgb ${px.centre.rgb.map((v) => v.toFixed(3))}`);
-  check(lum(px.corner) < 0.5 && lum(px.corner) > 0.3, `background at corner, linear rgb ${px.corner.rgb.map((v) => v.toFixed(3))}`);
+  const f = (v) => v.map((x) => x.toFixed(3));
+  check(px.samples >= 8, `accumulated ${px.samples} samples`);
+  check(px.red[0] > 2 * px.red[1], `left wall is red, linear rgb ${f(px.red)}`);
+  check(px.green[1] > 1.5 * px.green[0], `right wall is green, linear rgb ${f(px.green)}`);
+  check(px.light[0] > 5, `ceiling light is bright, linear rgb ${f(px.light)}`);
 
   await page.click('#lose');
-  await page.waitForFunction(() => document.getElementById('log').textContent.includes('recovered'), null, { timeout: 30000 });
-  await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 8, null, { timeout: 30000 });
+  await page.waitForFunction(() => document.getElementById('log').textContent.includes('recovered'), null, { timeout: 60000 });
+  await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 4, null, { timeout: 120000 });
   const after = await probe();
-  check(lum(after.centre) > 1.0 && after.centre.samples >= 8, `rendering resumed after device loss (${after.centre.samples} spp)`);
+  check(after.red[0] > 2 * after.red[1] && after.light[0] > 5 && after.samples >= 4, `rendering resumed after device loss (${after.samples} spp)`);
 
   const shot = process.argv.indexOf('--screenshot');
   if (shot > 0) await page.screenshot({ path: process.argv[shot + 1], fullPage: true });

@@ -14,6 +14,8 @@ import init, { GlintWeb } from './pkg/glint_web.js';
 export interface GlintOptions {
   /** RNG seed; same seed + scene + settings => same image. */
   seed?: number;
+  /** Debug: intersect every triangle instead of traversing the BVH. */
+  bruteForce?: boolean;
   /** Per-frame GPU budget in milliseconds for progressive sampling. */
   frameBudgetMs?: number;
   /** Called after each presented frame. */
@@ -66,7 +68,7 @@ export class Glint {
     if (!('gpu' in navigator)) throw new WebGpuUnavailableError();
     wasmReady ??= init();
     await wasmReady;
-    const engine = await GlintWeb.create(canvas, opts.seed ?? DEFAULT_SEED);
+    const engine = await GlintWeb.create(canvas, opts.seed ?? DEFAULT_SEED, opts.bruteForce ?? false);
     return new Glint(canvas, engine, opts);
   }
 
@@ -114,6 +116,12 @@ export class Glint {
   }
 
   private busy = 0;
+
+  /** Mean linear RGB over a pixel region (single readback; robust at low spp). */
+  async readRegionMean(x: number, y: number, w: number, h: number): Promise<[number, number, number]> {
+    const [r, g, b] = await this.exclusive((e) => e.readRegionMean(x, y, w, h));
+    return [r, g, b];
+  }
 
   /** Start the progressive render loop. */
   start(): void {
@@ -167,7 +175,7 @@ export class Glint {
     this.stop();
     try {
       this.engine.free();
-      this.engine = await GlintWeb.create(this.canvas, this.opts.seed ?? DEFAULT_SEED);
+      this.engine = await GlintWeb.create(this.canvas, this.opts.seed ?? DEFAULT_SEED, this.opts.bruteForce ?? false);
       this.opts.onRecovered?.();
       this.start();
     } catch (e) {

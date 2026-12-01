@@ -18,7 +18,9 @@ declare global {
 }
 
 async function main() {
+  const params = new URLSearchParams(location.search);
   const glint = await Glint.create(canvas, {
+    bruteForce: params.has('brute'),
     onProgress: ({ samples }) => (status.textContent = `${samples} spp`),
     onError: (e) => print(`error: ${e.message}`, 'err'),
     onRecovered: () => print('device lost → engine recovered'),

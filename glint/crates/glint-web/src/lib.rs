@@ -10,8 +10,8 @@
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use glint_core::RenderSettings;
-    use glint_gpu::{ContextOptions, GpuContext, hello::HelloRenderer, selftest};
+    use glint_core::{RenderSettings, Scene};
+    use glint_gpu::{ContextOptions, GpuContext, PathTracer, PathTracerOptions, selftest};
     use wasm_bindgen::prelude::*;
 
     /// Install the panic hook and console logger (idempotent).
@@ -27,7 +27,7 @@ mod web {
         ctx: GpuContext,
         surface: glint_gpu::wgpu::Surface<'static>,
         config: glint_gpu::wgpu::SurfaceConfiguration,
-        renderer: HelloRenderer,
+        renderer: PathTracer,
     }
 
     fn js_err(e: impl std::fmt::Display) -> JsError {
@@ -41,6 +41,7 @@ mod web {
         pub async fn create(
             canvas: web_sys::HtmlCanvasElement,
             seed: u32,
+            brute_force: bool,
         ) -> Result<GlintWeb, JsError> {
             use glint_gpu::wgpu;
             let (width, height) = (canvas.width().max(1), canvas.height().max(1));
@@ -81,7 +82,12 @@ mod web {
                 height,
                 seed,
             };
-            let renderer = HelloRenderer::new(&ctx, settings, Some(format))
+            let opts = PathTracerOptions {
+                present_format: Some(format),
+                use_bvh: !brute_force,
+                ..Default::default()
+            };
+            let renderer = PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts)
                 .await
                 .map_err(js_err)?;
             Ok(GlintWeb {
@@ -117,13 +123,8 @@ mod web {
         pub fn frame(&mut self, samples: u32) -> Result<u32, JsError> {
             use glint_gpu::wgpu::CurrentSurfaceTexture as T;
             self.ctx.check_alive().map_err(js_err)?;
-            let mut enc = self.ctx.device.create_command_encoder(&Default::default());
-            for _ in 0..samples {
-                self.renderer.dispatch_sample(&self.ctx, &mut enc);
-                // One uniform write is visible per submission; submit per sample.
-                self.ctx.queue.submit([enc.finish()]);
-                enc = self.ctx.device.create_command_encoder(&Default::default());
-            }
+            // Each tile of each sample is its own submission (watchdog safety).
+            self.renderer.render_samples(&self.ctx, samples);
             let frame = match self.surface.get_current_texture() {
                 T::Success(t) | T::Suboptimal(t) => t,
                 T::Outdated | T::Lost => {
@@ -133,6 +134,7 @@ mod web {
                 T::Timeout | T::Occluded => return Ok(self.renderer.samples()),
                 T::Validation => return Err(JsError::new("surface validation error")),
             };
+            let mut enc = self.ctx.device.create_command_encoder(&Default::default());
             let view = frame.texture.create_view(&Default::default());
             self.renderer.present(&mut enc, &view);
             self.ctx.queue.submit([enc.finish()]);
@@ -156,6 +158,39 @@ mod web {
             let p = accum[(y * s.width + x) as usize];
             let n = p[3].max(1.0);
             Ok(vec![p[0] / n, p[1] / n, p[2] / n, p[3]])
+        }
+
+        /// Mean linear RGB over the `w × h` region at `(x, y)` (one readback).
+        /// Averaging many pixels makes low-sample checks meaningful.
+        #[wasm_bindgen(js_name = readRegionMean)]
+        pub async fn read_region_mean(
+            &self,
+            x: u32,
+            y: u32,
+            w: u32,
+            h: u32,
+        ) -> Result<Vec<f32>, JsError> {
+            let s = *self.renderer.settings();
+            if w == 0 || h == 0 || x + w > s.width || y + h > s.height {
+                return Err(JsError::new("region out of range"));
+            }
+            let accum = self.renderer.read_accum(&self.ctx).await.map_err(js_err)?;
+            let mut sum = [0.0f64; 3];
+            for j in y..y + h {
+                for i in x..x + w {
+                    let p = accum[(j * s.width + i) as usize];
+                    let n = p[3].max(1.0) as f64;
+                    for c in 0..3 {
+                        sum[c] += p[c] as f64 / n;
+                    }
+                }
+            }
+            let n = (w * h) as f64;
+            Ok(vec![
+                (sum[0] / n) as f32,
+                (sum[1] / n) as f32,
+                (sum[2] / n) as f32,
+            ])
         }
 
         /// Samples accumulated so far.
