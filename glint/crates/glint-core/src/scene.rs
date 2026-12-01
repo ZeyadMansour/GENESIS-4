@@ -495,6 +495,84 @@ impl Scene {
         scene
     }
 
+    /// Dispersion scene with a triangular prism (BK7-like, n = 1.5046 + 0.0042 / λ²).
+    /// The prism runs along x (from −1.5 to 1.5). Its cross-section is a triangle in the
+    /// y–z plane, with vertices (y, z) = (−1, −0.8), (1, −0.8) and (0, 0.9), so the apex faces
+    /// the camera. Behind it, at z = −3, the backdrop is stripes of unit height, alternately
+    /// white and black. Light refracted by the prism spreads vertically, and each edge
+    /// appears as a spectrum. Camera 5 units back, vertical fov 30°, no environment.
+    pub fn glass_prism() -> Self {
+        let mut scene = Scene::new(Camera {
+            origin: [0.0, 0.0, 5.0],
+            target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 30.0,
+        });
+        let lit = scene.add_material([0.0; 3], [1.0; 3]);
+        let dark = scene.add_material([0.0; 3], [0.0; 3]);
+        let glass = scene.add_dispersive_glass(1.5046, 0.0042);
+        let towards = [0.0, 0.0, 5.0];
+        // Horizontal stripes of unit height, alternately white and black, so the prism
+        // always refracts some edge into view.
+        for j in 0..8 {
+            let y0 = -4.0 + j as f32;
+            let mat = if j % 2 == 0 { lit } else { dark };
+            scene.add_quad_facing(
+                [
+                    [-10.0, y0, -3.0],
+                    [10.0, y0, -3.0],
+                    [10.0, y0 + 1.0, -3.0],
+                    [-10.0, y0 + 1.0, -3.0],
+                ],
+                towards,
+                mat,
+            );
+        }
+        // Prism: cross-section (y, z) triangle, extruded along x in [−1.5, 1.5].
+        let (x0, x1) = (-1.5f32, 1.5f32);
+        let tri = [[-1.0f32, -0.8], [1.0, -0.8], [0.0, 0.9]];
+        let g = [
+            (tri[0][0] + tri[1][0] + tri[2][0]) / 3.0,
+            (tri[0][1] + tri[1][1] + tri[2][1]) / 3.0,
+        ];
+        let pt = |x: f32, p: [f32; 2]| [x, p[0], p[1]];
+        for i in 0..3 {
+            let (a, b) = (tri[i], tri[(i + 1) % 3]);
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let (ey, ez) = (b[0] - a[0], b[1] - a[1]);
+            let len = (ey * ey + ez * ez).sqrt();
+            // Outward 2D normal: the perpendicular that points away from the centroid.
+            let mut n2 = [ez / len, -ey / len];
+            if n2[0] * (mid[0] - g[0]) + n2[1] * (mid[1] - g[1]) < 0.0 {
+                n2 = [-n2[0], -n2[1]];
+            }
+            let far = [0.0, mid[0] + 5.0 * n2[0], mid[1] + 5.0 * n2[1]];
+            scene.add_quad_facing([pt(x0, a), pt(x1, a), pt(x1, b), pt(x0, b)], far, glass);
+        }
+        for (x, outward) in [(x0, -1.0f32), (x1, 1.0)] {
+            let mut v = [pt(x, tri[0]), pt(x, tri[1]), pt(x, tri[2])];
+            let e1 = [v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]];
+            let e2 = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
+            let n = [
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            ];
+            if n[0] * outward < 0.0 {
+                v.swap(1, 2);
+            }
+            scene.triangles.push(Triangle {
+                v,
+                material: glass,
+                n: None,
+                uv: None,
+                tan: None,
+            });
+        }
+        scene.environment = [0.0; 3];
+        scene
+    }
+
     /// Grey sphere under a uniform environment (white furnace test).
     pub fn furnace_sphere(albedo: f32) -> Self {
         let mut s = Scene::new(Camera {
@@ -610,6 +688,7 @@ impl Scene {
             "soup" => Some(Self::triangle_soup(3000, 1)),
             "glass-edge" => Some(Self::glass_edge()),
             "glass-edge-const" => Some(Self::glass_edge_with(0.0)),
+            "glass-prism" => Some(Self::glass_prism()),
             _ => None,
         }
     }
@@ -618,6 +697,7 @@ impl Scene {
     pub const BUILTIN_NAMES: &'static [&'static str] = &[
         "cornell",
         "glass-edge",
+        "glass-prism",
         "furnace",
         "furnace-0.5",
         "furnace-inside",

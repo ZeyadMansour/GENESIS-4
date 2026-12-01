@@ -2,12 +2,11 @@
 """Mitsuba 3 spectral reference for Glint's `glass-edge` scene (dispersion test).
 
 Same geometry as `glint_core::Scene::glass_edge`: a coloured (0.8, 0.3, 0.2) and a grey
-(0.5) backdrop half, a smooth BK7 dielectric sphere (Mitsuba's named spectrum `bk7`, so
-the index varies with wavelength) and a uniform environment of 1. Renders in the
+(0.5) backdrop half, a smooth dielectric sphere with constant index 1.5046 (Mitsuba's
+named `bk7` spectrum does not disperse in 3.9.1, so this is not a dispersion reference) and a uniform environment of 1. Renders in the
 `scalar_spectral` variant and writes a linear-RGB PFM.
 
-Usage: mitsuba_glass_edge.py OUT.pfm WIDTH HEIGHT SPP [--constant-ior]
---constant-ior uses n = 1.5046 without dispersion (the reference for Glint's RGB mode).
+Usage: mitsuba_glass_edge.py OUT.pfm WIDTH HEIGHT SPP
 Requires: pip install mitsuba numpy   (tested with Mitsuba 3.9.1)
 """
 import sys
@@ -19,8 +18,7 @@ mi.set_variant("scalar_spectral")
 
 def main():
     out, width, height, spp = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-    constant = "--constant-ior" in sys.argv
-    int_ior = 1.5046 if constant else "bk7"
+    int_ior = 1.5046  # Mitsuba 3.9.1 does not disperse named spectra here (see M3 report)
     T = mi.ScalarTransform4f
     backdrop_left = {
         "type": "rectangle",
