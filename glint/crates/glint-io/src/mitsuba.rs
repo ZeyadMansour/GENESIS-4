@@ -86,7 +86,8 @@ pub fn export(
                 let p = t.v[k];
                 let n = t.n.map_or(flat, |n| normalize(n[k]));
                 let _ = writeln!(obj, "v {:.7} {:.7} {:.7}", p[0], p[1], p[2]);
-                let _ = writeln!(obj, "vt {:.7} {:.7}", uv[k][0], uv[k][1]);
+                // glTF UVs have v = 0 at the top row; Mitsuba's bitmap lookup needs v flipped.
+                let _ = writeln!(obj, "vt {:.7} {:.7}", uv[k][0], 1.0 - uv[k][1]);
                 let _ = writeln!(obj, "vn {:.7} {:.7} {:.7}", n[0], n[1], n[2]);
             }
         }
