@@ -1,0 +1,187 @@
+//! # glint-web
+//!
+//! wasm-bindgen bindings: the browser entry point of the Glint engine. The
+//! TypeScript wrapper in `web/src/glint.ts` is the public API; this module is
+//! its low-level backend and is not meant to be used directly.
+//!
+//! Device-loss recovery is driven from TypeScript: when [`GlintWeb::is_lost`]
+//! turns true, the wrapper calls `free()` and creates a new instance on the
+//! same canvas.
+
+#[cfg(target_arch = "wasm32")]
+mod web {
+    use glint_core::RenderSettings;
+    use glint_gpu::{ContextOptions, GpuContext, hello::HelloRenderer, selftest};
+    use wasm_bindgen::prelude::*;
+
+    /// Install the panic hook and console logger (idempotent).
+    #[wasm_bindgen(start)]
+    pub fn init() {
+        console_error_panic_hook::set_once();
+        let _ = console_log::init_with_level(log::Level::Info);
+    }
+
+    /// Engine instance bound to one canvas.
+    #[wasm_bindgen]
+    pub struct GlintWeb {
+        ctx: GpuContext,
+        surface: glint_gpu::wgpu::Surface<'static>,
+        config: glint_gpu::wgpu::SurfaceConfiguration,
+        renderer: HelloRenderer,
+    }
+
+    fn js_err(e: impl std::fmt::Display) -> JsError {
+        JsError::new(&e.to_string())
+    }
+
+    #[wasm_bindgen]
+    impl GlintWeb {
+        /// Create the engine on `canvas`. Rejects with a readable message if
+        /// WebGPU is unavailable or device creation fails.
+        pub async fn create(
+            canvas: web_sys::HtmlCanvasElement,
+            seed: u32,
+        ) -> Result<GlintWeb, JsError> {
+            use glint_gpu::wgpu;
+            let (width, height) = (canvas.width().max(1), canvas.height().max(1));
+            let instance = GpuContext::create_instance();
+            let surface = instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))
+                .map_err(js_err)?;
+            let ctx =
+                GpuContext::with_instance(instance, Some(&surface), &ContextOptions::default())
+                    .await
+                    .map_err(js_err)?;
+
+            let surface_caps = surface.get_capabilities(&ctx.adapter);
+            // Prefer a non-sRGB format: canvases are typically bgra8unorm and
+            // the present shader then applies the sRGB OETF itself.
+            let format = surface_caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| !f.is_srgb())
+                .or_else(|| surface_caps.formats.first().copied())
+                .ok_or_else(|| JsError::new("canvas reports no supported formats"))?;
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: surface_caps.alpha_modes[0],
+                view_formats: vec![],
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+            surface.configure(&ctx.device, &config);
+
+            let settings = RenderSettings {
+                width,
+                height,
+                seed,
+            };
+            let renderer = HelloRenderer::new(&ctx, settings, Some(format))
+                .await
+                .map_err(js_err)?;
+            Ok(GlintWeb {
+                ctx,
+                surface,
+                config,
+                renderer,
+            })
+        }
+
+        /// Multi-line adapter/feature/limit summary.
+        pub fn capabilities(&self) -> String {
+            self.ctx.caps.summary()
+        }
+
+        /// Adapter name.
+        #[wasm_bindgen(getter, js_name = adapterName)]
+        pub fn adapter_name(&self) -> String {
+            self.ctx.caps.adapter_name.clone()
+        }
+
+        /// Run the hash kernel and compare with the CPU reference.
+        /// Resolves to `[count, dispatches, mismatches]`.
+        #[wasm_bindgen(js_name = selfTest)]
+        pub async fn self_test(&self, count: u32, seed: u32) -> Result<Vec<u32>, JsError> {
+            let r = selftest::run_hash_selftest(&self.ctx, count, seed)
+                .await
+                .map_err(js_err)?;
+            Ok(vec![r.count, r.dispatches, r.mismatches])
+        }
+
+        /// Accumulate `samples` samples and present. Returns total samples.
+        pub fn frame(&mut self, samples: u32) -> Result<u32, JsError> {
+            use glint_gpu::wgpu::CurrentSurfaceTexture as T;
+            self.ctx.check_alive().map_err(js_err)?;
+            let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+            for _ in 0..samples {
+                self.renderer.dispatch_sample(&self.ctx, &mut enc);
+                // One uniform write is visible per submission; submit per sample.
+                self.ctx.queue.submit([enc.finish()]);
+                enc = self.ctx.device.create_command_encoder(&Default::default());
+            }
+            let frame = match self.surface.get_current_texture() {
+                T::Success(t) | T::Suboptimal(t) => t,
+                T::Outdated | T::Lost => {
+                    self.surface.configure(&self.ctx.device, &self.config);
+                    return Ok(self.renderer.samples());
+                }
+                T::Timeout | T::Occluded => return Ok(self.renderer.samples()),
+                T::Validation => return Err(JsError::new("surface validation error")),
+            };
+            let view = frame.texture.create_view(&Default::default());
+            self.renderer.present(&mut enc, &view);
+            self.ctx.queue.submit([enc.finish()]);
+            self.ctx.queue.present(frame);
+            if let Some(e) = self.ctx.take_errors().into_iter().next() {
+                return Err(JsError::new(&e));
+            }
+            Ok(self.renderer.samples())
+        }
+
+        /// Read back the accumulation buffer and return the mean linear RGB of
+        /// pixel `(x, y)`. Used by tests to verify the GPU result independently
+        /// of canvas compositing.
+        #[wasm_bindgen(js_name = readPixel)]
+        pub async fn read_pixel(&self, x: u32, y: u32) -> Result<Vec<f32>, JsError> {
+            let s = *self.renderer.settings();
+            if x >= s.width || y >= s.height {
+                return Err(JsError::new("pixel out of range"));
+            }
+            let accum = self.renderer.read_accum(&self.ctx).await.map_err(js_err)?;
+            let p = accum[(y * s.width + x) as usize];
+            let n = p[3].max(1.0);
+            Ok(vec![p[0] / n, p[1] / n, p[2] / n, p[3]])
+        }
+
+        /// Samples accumulated so far.
+        #[wasm_bindgen(getter)]
+        pub fn samples(&self) -> u32 {
+            self.renderer.samples()
+        }
+
+        /// Restart progressive accumulation.
+        pub fn reset(&mut self) {
+            self.renderer.reset();
+        }
+
+        /// Whether the GPU device has been lost (recreate the instance).
+        #[wasm_bindgen(js_name = isLost)]
+        pub fn is_lost(&self) -> bool {
+            self.ctx.is_lost()
+        }
+
+        /// Destroy the device to exercise the recovery path.
+        #[wasm_bindgen(js_name = simulateDeviceLoss)]
+        pub fn simulate_device_loss(&self) {
+            self.ctx.destroy();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use web::*;
