@@ -29,6 +29,9 @@ pub struct PathTracerOptions {
     pub rr_start_bounce: u32,
     /// Traverse the BVH (otherwise brute-force every triangle; for validation).
     pub use_bvh: bool,
+    /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
+    /// Off gives the M1 BSDF-only estimator (for variance comparisons).
+    pub use_nee: bool,
     /// Tile edge in pixels.
     pub tile_size: u32,
     /// Surface format to build the present pipeline for (`None`: headless).
@@ -41,6 +44,7 @@ impl Default for PathTracerOptions {
             max_bounces: DEFAULT_MAX_BOUNCES,
             rr_start_bounce: DEFAULT_RR_START_BOUNCE,
             use_bvh: true,
+            use_nee: true,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
         }
@@ -134,6 +138,7 @@ impl PathTracer {
         let tris = storage(device, "triangles", &gpu.triangles);
         let spheres = storage(device, "spheres", &gpu.spheres);
         let mats = storage(device, "materials", &gpu.materials);
+        let emitters = storage(device, "emitters", &gpu.emitters);
         let accum = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("accum"),
             size: accum_size,
@@ -165,11 +170,19 @@ impl PathTracer {
             sphere_count: gpu.spheres.len() as u32,
             tri_count: gpu.triangles.len() as u32,
             env: scene.environment,
-            flags: if opts.use_bvh {
+            flags: (if opts.use_bvh {
                 PathParams::FLAG_USE_BVH
             } else {
                 0
-            },
+            }) | (if opts.use_nee {
+                PathParams::FLAG_NEE
+            } else {
+                0
+            }),
+            emitter_count: gpu.emitters.len() as u32,
+            light_area: gpu.light_area,
+            _p0: 0,
+            _p1: 0,
         };
 
         let defines = ctx.caps.shader_defines();
@@ -189,6 +202,7 @@ impl PathTracer {
                     wgpu::BufferBindingType::Storage { read_only: false },
                     false,
                 ),
+                bgl_entry(7, ro, false),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -233,6 +247,10 @@ impl PathTracer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: accum.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: emitters.as_entire_binding(),
                 },
             ],
         });

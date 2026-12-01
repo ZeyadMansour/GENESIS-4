@@ -330,3 +330,32 @@ fn cornell_box_matches_mitsuba_reference() {
         );
     }
 }
+
+/// The GPU BSDF against Mitsuba 3: a convex rough conductor of unit Fresnel
+/// seen head-on under a uniform environment. Only one bounce is involved, so the
+/// centre of the sphere reads the directional albedo E(μ≈1). Mitsuba's
+/// `roughconductor` gives 0.3115 at alpha 1 (roughness 1); see
+/// `tests/scripts/ggx_albedo_mitsuba.py`. Energy loss is expected here: there is
+/// no multiple-scattering compensation yet.
+#[test]
+fn rough_conductor_sphere_matches_mitsuba_directional_albedo() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::furnace_sphere(1.0);
+    scene.materials[0].metallic = 1.0;
+    scene.materials[0].roughness = 1.0;
+    let (w, h) = (64u32, 64u32);
+    let img = render(&ctx, &scene, (w, h, 9), 512, Default::default());
+    // Centre 8×8 block: μ ≈ 0.99, so the reference is E(1) to within ~1%.
+    let mut sum = 0.0f64;
+    for y in 28..36 {
+        for x in 28..36 {
+            sum += px(&img, w, x, y)[0] as f64;
+        }
+    }
+    let mean = sum / 64.0;
+    eprintln!("rough conductor centre albedo {mean:.4} (Mitsuba 0.3115)");
+    assert!(
+        (mean - 0.3115).abs() < 0.02,
+        "centre albedo {mean}, expected 0.3115 ± 0.02"
+    );
+}

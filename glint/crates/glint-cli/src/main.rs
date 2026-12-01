@@ -26,7 +26,9 @@ use glint_gpu::{
 
 const USAGE: &str = "usage: glint <info|selftest|hello|render|compare|scene-dump> [options]\n\
   render:   --scene cornell|furnace|furnace-0.5|furnace-inside (default cornell)\n\
-            --width W --height H --spp N --bounces N --tile T --brute\n\
+            --width W --height H --spp N --bounces N --tile T --brute --no-nee\n\
+            --gltf FILE (glTF scene, framed with an overhead light; --light L --env E)\n\
+            --tonemap clamp|aces\n\
             --out FILE.png --pfm FILE.pfm\n\
   compare:  TEST.pfm REF.pfm\n\
   scene-dump: NAME [--width W --height H --bounces N]\n\
@@ -148,11 +150,28 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             Ok(true)
         }
         "render" => {
-            let name: String = args.get("--scene", "cornell".to_string())?;
-            let scene = Scene::builtin(&name).ok_or(format!(
-                "unknown scene '{name}' (try {:?})",
-                Scene::BUILTIN_NAMES
-            ))?;
+            let (name, scene) = match args.opt("--gltf") {
+                Some(path) => {
+                    let mut g = glint_io::gltf::load(path).map_err(|e| e.to_string())?;
+                    let light: f32 = args.get("--light", 40.0)?;
+                    let env: f32 = args.get("--env", 0.05)?;
+                    g.frame(light, env);
+                    (path.to_string(), g.scene)
+                }
+                None => {
+                    let name: String = args.get("--scene", "cornell".to_string())?;
+                    let scene = Scene::builtin(&name).ok_or(format!(
+                        "unknown scene '{name}' (try {:?})",
+                        Scene::BUILTIN_NAMES
+                    ))?;
+                    (name, scene)
+                }
+            };
+            let tonemap = match args.get("--tonemap", "clamp".to_string())?.as_str() {
+                "clamp" => glint_io::Tonemap::Clamp,
+                "aces" => glint_io::Tonemap::Aces,
+                other => return Err(format!("unknown tonemap '{other}' (clamp|aces)")),
+            };
             let d = RenderSettings::default();
             let settings = RenderSettings {
                 width: args.get("--width", 256)?,
@@ -163,6 +182,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             let opts = PathTracerOptions {
                 max_bounces: args.get("--bounces", DEFAULT_MAX_BOUNCES)?,
                 use_bvh: !args.has("--brute"),
+                use_nee: !args.has("--no-nee"),
                 tile_size: args.get("--tile", glint_core::settings::DEFAULT_TILE_SIZE_PX)?,
                 ..Default::default()
             };
@@ -188,7 +208,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     .chunks_exact(3)
                     .map(|p| [p[0], p[1], p[2], 1.0])
                     .collect();
-                let rgba = glint_io::resolve_accum_to_srgb8(&accum);
+                let rgba = glint_io::resolve_accum_to_srgb8_with(&accum, tonemap);
                 glint_io::write_png_rgba8(path, settings.width, settings.height, &rgba)
                     .map_err(|e| e.to_string())?;
             }
