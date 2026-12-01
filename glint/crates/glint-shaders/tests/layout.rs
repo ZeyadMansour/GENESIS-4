@@ -8,9 +8,90 @@ use glint_shaders::{Defines, preprocess, validate};
 
 /// (WGSL struct name, Rust size, Rust field offsets) for every shared struct.
 fn shared_structs() -> Vec<(&'static str, usize, Vec<usize>)> {
-    use glint_core::{FrameUniforms, HashParams};
+    use glint_core::{
+        CameraUniforms, FrameUniforms, GpuBvhNode, GpuMaterial, GpuSphere, GpuTriangle, HashParams,
+        PathParams,
+    };
     use std::mem::{offset_of, size_of};
     vec![
+        (
+            "CameraUniforms",
+            size_of::<CameraUniforms>(),
+            vec![
+                offset_of!(CameraUniforms, origin),
+                offset_of!(CameraUniforms, tan_half_fov),
+                offset_of!(CameraUniforms, right),
+                offset_of!(CameraUniforms, aspect),
+                offset_of!(CameraUniforms, up),
+                offset_of!(CameraUniforms, _p0),
+                offset_of!(CameraUniforms, forward),
+                offset_of!(CameraUniforms, _p1),
+            ],
+        ),
+        (
+            "PathParams",
+            size_of::<PathParams>(),
+            vec![
+                offset_of!(PathParams, width),
+                offset_of!(PathParams, height),
+                offset_of!(PathParams, frame_index),
+                offset_of!(PathParams, seed),
+                offset_of!(PathParams, tile_x),
+                offset_of!(PathParams, tile_y),
+                offset_of!(PathParams, tile_w),
+                offset_of!(PathParams, tile_h),
+                offset_of!(PathParams, max_bounces),
+                offset_of!(PathParams, rr_start_bounce),
+                offset_of!(PathParams, sphere_count),
+                offset_of!(PathParams, tri_count),
+                offset_of!(PathParams, env),
+                offset_of!(PathParams, flags),
+            ],
+        ),
+        (
+            "GpuBvhNode",
+            size_of::<GpuBvhNode>(),
+            vec![
+                offset_of!(GpuBvhNode, bmin),
+                offset_of!(GpuBvhNode, left_first),
+                offset_of!(GpuBvhNode, bmax),
+                offset_of!(GpuBvhNode, count),
+            ],
+        ),
+        (
+            "GpuTriangle",
+            size_of::<GpuTriangle>(),
+            vec![
+                offset_of!(GpuTriangle, v0),
+                offset_of!(GpuTriangle, material),
+                offset_of!(GpuTriangle, e1),
+                offset_of!(GpuTriangle, _p0),
+                offset_of!(GpuTriangle, e2),
+                offset_of!(GpuTriangle, _p1),
+            ],
+        ),
+        (
+            "GpuSphere",
+            size_of::<GpuSphere>(),
+            vec![
+                offset_of!(GpuSphere, center),
+                offset_of!(GpuSphere, radius),
+                offset_of!(GpuSphere, material),
+                offset_of!(GpuSphere, _p0),
+                offset_of!(GpuSphere, _p1),
+                offset_of!(GpuSphere, _p2),
+            ],
+        ),
+        (
+            "GpuMaterial",
+            size_of::<GpuMaterial>(),
+            vec![
+                offset_of!(GpuMaterial, albedo),
+                offset_of!(GpuMaterial, _p0),
+                offset_of!(GpuMaterial, emission),
+                offset_of!(GpuMaterial, _p1),
+            ],
+        ),
         (
             "HashParams",
             size_of::<HashParams>(),
