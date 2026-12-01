@@ -26,6 +26,10 @@ pub struct Material {
     pub roughness: f32,
     /// Dielectric specular strength (0 = pure Lambertian, the M1 model).
     pub specular: f32,
+    /// Smooth dielectric transmission (glass) when > 0.5; the path is specular there.
+    pub transmission: f32,
+    /// Index of refraction used for transmission.
+    pub ior: f32,
     /// Index into [`Scene::base_textures`], if any.
     pub base_tex: Option<u32>,
     /// Index into [`Scene::mr_textures`], if any.
@@ -45,6 +49,8 @@ impl Material {
             metallic: 0.0,
             roughness: 0.5,
             specular: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
             base_tex: None,
             mr_tex: None,
             normal_tex: None,
@@ -275,6 +281,15 @@ impl Scene {
         (self.materials.len() - 1) as u32
     }
 
+    /// Add smooth glass with index of refraction `ior` (no absorption), returning its index.
+    pub fn add_glass(&mut self, ior: f32) -> u32 {
+        let mut m = Material::diffuse([1.0; 3], [0.0; 3]);
+        m.transmission = 1.0;
+        m.ior = ior;
+        self.materials.push(m);
+        (self.materials.len() - 1) as u32
+    }
+
     /// Add a principled material (GGX conductor/dielectric), returning its index.
     pub fn add_principled(
         &mut self,
@@ -289,6 +304,8 @@ impl Scene {
             metallic,
             roughness,
             specular,
+            transmission: 0.0,
+            ior: 1.5,
             base_tex: None,
             mr_tex: None,
             normal_tex: None,
@@ -714,8 +731,8 @@ impl Scene {
                     mr_tex: m.mr_tex.map_or(-1, |i| i as i32),
                     normal_tex: m.normal_tex.map_or(-1, |i| i as i32),
                     emissive_tex: m.emissive_tex.map_or(-1, |i| i as i32),
-                    _p0: 0,
-                    _p1: 0,
+                    ior: m.ior,
+                    transmission: m.transmission,
                     _p2: 0,
                 })
                 .collect(),

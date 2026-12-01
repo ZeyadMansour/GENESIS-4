@@ -189,3 +189,46 @@ fn bsdf_sample(m: GpuMaterial, wo: vec3<f32>, u1: f32, u2: f32, uc: f32) -> Bsdf
     out.valid = true;
     return out;
 }
+
+// Unpolarised Fresnel reflectance of a smooth dielectric interface; eta = n_t / n_i.
+// CPU twin glint_core::bsdf::fresnel_dielectric.
+fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if (sin2_t >= 1.0) {
+        return 1.0;
+    }
+    let cos_t = sqrt(1.0 - sin2_t);
+    let r_parl = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    let r_perp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    return 0.5 * (r_parl * r_parl + r_perp * r_perp);
+}
+
+// Smooth dielectric: reflect with probability R, else refract (radiance weight 1/eta²).
+// CPU twin glint_core::bsdf::glass_sample.
+fn glass_sample(wo: vec3<f32>, eta: f32, uc: f32) -> BsdfSample {
+    var out: BsdfSample;
+    out.valid = false;
+    let cos_i = wo.z;
+    if (cos_i <= 0.0) {
+        return out;
+    }
+    let r = fresnel_dielectric(cos_i, eta);
+    if (uc < r) {
+        out.wi = vec3<f32>(-wo.x, -wo.y, wo.z);
+        out.f = vec3<f32>(r / cos_i);
+        out.pdf = r;
+        out.valid = true;
+        return out;
+    }
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if (sin2_t >= 1.0) {
+        return out;
+    }
+    let cos_t = sqrt(1.0 - sin2_t);
+    let t = 1.0 - r;
+    out.wi = vec3<f32>(-wo.x / eta, -wo.y / eta, -cos_t);
+    out.f = vec3<f32>(t / (eta * eta * cos_t));
+    out.pdf = t;
+    out.valid = true;
+    return out;
+}

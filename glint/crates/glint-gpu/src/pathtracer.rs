@@ -519,7 +519,10 @@ impl PathTracer {
 
         // Wavefront passes need more storage buffers than the megakernel: use them only
         // where the adapter allows it (WebGPU baseline is 8; the wavefront needs 11).
+        // Glass (smooth dielectric) is handled by the megakernel only: scenes with glass fall back to it.
+        let has_glass = scene.materials.iter().any(|m| m.transmission > 0.5);
         let wavefront = if opts.wavefront
+            && !has_glass
             && ctx.caps.limits.max_storage_buffers_per_shader_stage
                 >= crate::wavefront::REQUIRED_STORAGE_BUFFERS
         {

@@ -301,6 +301,8 @@ fn build(
                         metallic: pbr.metallic_factor(),
                         roughness: pbr.roughness_factor(),
                         specular: 0.5,
+                        transmission: 0.0,
+                        ior: 1.5,
                         base_tex,
                         mr_tex,
                         normal_tex,

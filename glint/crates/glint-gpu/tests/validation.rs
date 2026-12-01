@@ -1009,3 +1009,35 @@ fn light_through_aperture_matches_form_factor() {
         "rendered {mean}, expected {expected}"
     );
 }
+
+/// White furnace with a smooth glass sphere: glass absorbs nothing and the
+/// environment is uniform 1, so every pixel must be 1. Checks that reflection
+/// and refraction conserve energy, including entering and leaving the sphere.
+#[test]
+fn glass_sphere_white_furnace() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 5.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let glass = scene.add_glass(1.5);
+    scene.add_sphere([0.0; 3], 1.0, glass);
+    scene.environment = [1.0; 3];
+    let img = render(
+        &ctx,
+        &scene,
+        (32, 32, 3),
+        512,
+        PathTracerOptions {
+            max_bounces: 64,
+            ..Default::default()
+        },
+    );
+    let mean = metrics::mean_rgb(&img);
+    eprintln!("glass furnace: mean {mean:?}");
+    for (c, m) in mean.iter().enumerate() {
+        assert!((m - 1.0).abs() < 0.01, "channel {c}: {m} (all {mean:?})");
+    }
+}

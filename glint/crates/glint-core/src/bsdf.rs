@@ -490,3 +490,113 @@ mod tests {
         }
     }
 }
+
+/// Unpolarised Fresnel reflectance of a smooth dielectric interface. `cos_i` is
+/// the cosine of the incident angle on the incident side (in `[0, 1]`), and
+/// `eta = n_t / n_i`. Returns 1 for total internal reflection.
+pub fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let r_parl = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    let r_perp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    0.5 * (r_parl * r_parl + r_perp * r_perp)
+}
+
+/// Smooth dielectric interface: choose reflection with probability `R`, else
+/// refraction, with `uc` in `[0, 1)`. `wo` is in the local shading frame (z > 0,
+/// on the side the ray came from). `eta = n_t / n_i`.
+///
+/// The sample weight `f · |cos| / pdf` is 1 for reflection and `1 / eta²` for
+/// refraction (radiance transport). The factors from entering and leaving a
+/// closed glass object cancel.
+pub fn glass_sample(wo: Vec3, eta: f32, uc: f32) -> Option<BsdfSample> {
+    let cos_i = wo[2];
+    if cos_i <= 0.0 {
+        return None;
+    }
+    let r = fresnel_dielectric(cos_i, eta);
+    if uc < r {
+        let wi = [-wo[0], -wo[1], wo[2]];
+        return Some(BsdfSample {
+            wi,
+            f: [r / cos_i; 3],
+            pdf: r,
+        });
+    }
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 {
+        return None;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let t = 1.0 - r;
+    let wi = [-wo[0] / eta, -wo[1] / eta, -cos_t];
+    Some(BsdfSample {
+        wi,
+        f: [t / (eta * eta * cos_t); 3],
+        pdf: t,
+    })
+}
+
+#[cfg(test)]
+mod glass_tests {
+    use super::*;
+
+    #[test]
+    fn normal_incidence_reflectance_is_f0() {
+        // F0 = ((n - 1) / (n + 1))² = 0.04 for glass with n = 1.5, from either side.
+        assert!((fresnel_dielectric(1.0, 1.5) - 0.04).abs() < 1e-5);
+        assert!((fresnel_dielectric(1.0, 1.0 / 1.5) - 0.04).abs() < 1e-5);
+    }
+
+    #[test]
+    fn total_internal_reflection_from_inside() {
+        // From glass (eta = 1/1.5) at a grazing angle, everything reflects.
+        assert_eq!(fresnel_dielectric(0.3, 1.0 / 1.5), 1.0);
+        assert!(glass_sample([0.0, 0.0, 1.0], 1.0 / 1.5, 0.5).is_some());
+        let wo = [0.6f32, 0.0, 0.8];
+        // Near-grazing from inside: the refraction branch is unavailable.
+        let grazing = [0.99f32, 0.0, 0.141];
+        assert!(glass_sample(grazing, 1.0 / 1.5, 0.9999).is_some());
+        assert!(glass_sample(wo, 1.0 / 1.5, 0.99).is_some());
+    }
+
+    #[test]
+    fn refraction_obeys_snell() {
+        let eta = 1.5f32;
+        let wo = [0.6f32, 0.0, 0.8];
+        let s = glass_sample(wo, eta, 0.9999).unwrap();
+        assert!(
+            s.wi[2] < 0.0,
+            "transmitted direction goes through the surface"
+        );
+        let sin_i = (1.0 - wo[2] * wo[2]).sqrt();
+        let sin_t = (1.0 - s.wi[2] * s.wi[2]).sqrt();
+        assert!(
+            (eta * sin_t - sin_i).abs() < 1e-4,
+            "{} vs {}",
+            eta * sin_t,
+            sin_i
+        );
+    }
+
+    #[test]
+    fn expected_weight_is_reflection_plus_scaled_transmission() {
+        // Over the sample distribution, E[f·|cos|/pdf] = R·1 + (1 - R)·(1/eta²).
+        let eta = 1.5f32;
+        let wo = [0.0f32, 0.6, 0.8];
+        let r = fresnel_dielectric(wo[2], eta);
+        let n = 10_000;
+        let mut sum = 0.0f64;
+        for i in 0..n {
+            let uc = (i as f32 + 0.5) / n as f32;
+            let s = glass_sample(wo, eta, uc).unwrap();
+            sum += (s.f[0] * s.wi[2].abs() / s.pdf) as f64;
+        }
+        let mean = sum / n as f64;
+        let expected = r as f64 + (1.0 - r as f64) / (eta * eta) as f64;
+        assert!((mean - expected).abs() < 1e-3, "{mean} vs {expected}");
+    }
+}

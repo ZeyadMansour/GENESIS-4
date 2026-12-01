@@ -168,7 +168,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let wo = vec3<f32>(dot(-dir, t), dot(-dir, b), dot(-dir, n));
 
         // Area NEE (dims: 3).
-        if (area_on) {
+        // Smooth glass is specular: no light sampling at this vertex.
+        let glass = mat.transmission > 0.5;
+        if (area_on && !glass) {
             let u = rng_next(&rng) * params.light_area;
             let ei = pick_emitter(u, params.emitter_count);
             let tri = triangles[emitters[ei].tri];
@@ -197,7 +199,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         // Environment NEE (dims: 2).
-        if (env_on) {
+        if (env_on && !glass) {
             let e1 = rng_next(&rng);
             let e2 = rng_next(&rng);
             let es = env_sample(e1, e2);
@@ -218,15 +220,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let u1 = rng_next(&rng);
         let u2 = rng_next(&rng);
         let uc = rng_next(&rng);
-        let bs = bsdf_sample(mat, wo, u1, u2, uc);
+        var bs: BsdfSample;
+        if (glass) {
+            // Entering glass when the ray comes from outside (front); eta = n_t / n_i.
+            let eta = select(1.0 / mat.ior, mat.ior, front);
+            bs = glass_sample(wo, eta, u1);
+        } else {
+            bs = bsdf_sample(mat, wo, u1, u2, uc);
+        }
         if (!bs.valid) {
             break;
         }
-        throughput *= bs.f * bs.wi.z / bs.pdf;
-        prev_pdf = bs.pdf;
+        throughput *= bs.f * abs(bs.wi.z) / bs.pdf;
+        // A specular bounce gets full emission weight: the light was not sampled here.
+        prev_pdf = select(bs.pdf, 1e15, glass);
         prev_pos = p;
         dir = bs.wi.x * t + bs.wi.y * b + bs.wi.z * n;
-        org = p + n * RAY_EPS;
+        // Refracted rays start on the far side of the surface.
+        org = p + select(n, -n, bs.wi.z < 0.0) * RAY_EPS;
 
         // Russian roulette (dims: 1).
         let peak = max(throughput.x, max(throughput.y, throughput.z));

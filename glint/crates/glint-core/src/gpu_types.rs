@@ -198,9 +198,11 @@ pub struct GpuMaterial {
     /// Emissive-texture layer, or -1 for none (sRGB array; multiplies `emission`).
     pub emissive_tex: i32,
     /// Padding.
-    pub _p0: u32,
+    /// Index of refraction for transmission.
+    pub ior: f32,
     /// Padding.
-    pub _p1: u32,
+    /// 1 = smooth glass (transmission), 0 = opaque.
+    pub transmission: f32,
     /// Padding.
     pub _p2: u32,
 }
