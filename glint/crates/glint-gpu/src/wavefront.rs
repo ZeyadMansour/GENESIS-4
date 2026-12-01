@@ -368,4 +368,79 @@ impl Wavefront {
         }
         ctx.queue.submit([enc.finish()]);
     }
+
+    /// Passes per sample: one init, then prepare, intersect and shade per bounce.
+    pub fn passes_per_sample(max_bounces: u32) -> u32 {
+        1 + 3 * (max_bounces + 1)
+    }
+
+    /// Same passes as `render_sample`, each timed with timestamp queries. Returns
+    /// the number of timed passes, written into `timing`.
+    pub fn render_sample_timed(
+        &self,
+        ctx: &GpuContext,
+        params: &PathParams,
+        timing: &crate::timing::PassTiming,
+    ) -> u32 {
+        ctx.queue
+            .write_buffer(&self.params, 0, bytemuck::bytes_of(params));
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("wavefront-timed"),
+            });
+        let groups = self
+            .pixels
+            .div_ceil(glint_core::settings::LINEAR_WORKGROUP_SIZE);
+        let mut k = 0u32;
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("wf-init"),
+                timestamp_writes: Some(timing.writes(k)),
+            });
+            k += 1;
+            pass.set_pipeline(&self.init);
+            pass.set_bind_group(0, &self.bind[0], &[]);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        for bounce in 0..=params.max_bounces {
+            let cur = (bounce % 2) as usize;
+            let next = 1 - cur;
+            enc.clear_buffer(&self.counts, next as u64 * 4, Some(4));
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wf-prepare"),
+                    timestamp_writes: Some(timing.writes(k)),
+                });
+                k += 1;
+                pass.set_pipeline(&self.prepare);
+                pass.set_bind_group(0, &self.bind[cur], &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            enc.copy_buffer_to_buffer(&self.counts, 16, &self.indirect, 0, 12);
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wf-intersect"),
+                    timestamp_writes: Some(timing.writes(k)),
+                });
+                k += 1;
+                pass.set_pipeline(&self.intersect);
+                pass.set_bind_group(0, &self.bind[cur], &[]);
+                pass.dispatch_workgroups_indirect(&self.indirect, 0);
+            }
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wf-shade"),
+                    timestamp_writes: Some(timing.writes(k)),
+                });
+                k += 1;
+                pass.set_pipeline(&self.shade);
+                pass.set_bind_group(0, &self.bind[cur], &[]);
+                pass.dispatch_workgroups_indirect(&self.indirect, 0);
+            }
+        }
+        timing.resolve(&mut enc, k);
+        ctx.queue.submit([enc.finish()]);
+        k
+    }
 }

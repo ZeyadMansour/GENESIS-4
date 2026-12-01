@@ -20,6 +20,7 @@ pub mod kernel;
 pub mod pathtracer;
 pub mod readback;
 pub mod selftest;
+pub mod timing;
 pub mod wavefront;
 
 pub use caps::Capabilities;

@@ -756,6 +756,42 @@ impl PathTracer {
         Ok(bytemuck::cast_slice(&bytes).to_vec())
     }
 
+    /// Time one wavefront sample pass by pass. Returns `(pass label, ms)` for
+    /// each pass in order. Only valid in wavefront mode.
+    pub async fn time_wavefront_sample(
+        &mut self,
+        ctx: &GpuContext,
+    ) -> Result<Vec<(String, f64)>, GpuError> {
+        let max_bounces = self.base_params.max_bounces;
+        let passes = crate::wavefront::Wavefront::passes_per_sample(max_bounces);
+        let timing = crate::timing::PassTiming::new(ctx, passes)?;
+        let params = PathParams {
+            frame_index: self.frame_index,
+            tile_x: 0,
+            tile_y: 0,
+            tile_w: self.settings.width,
+            tile_h: self.settings.height,
+            ..self.base_params
+        };
+        let timed = {
+            let Some(wf) = &self.wavefront else {
+                return Err(GpuError::Validation(
+                    "per-pass timing needs wavefront mode".into(),
+                ));
+            };
+            wf.render_sample_timed(ctx, &params, &timing)
+        };
+        self.frame_index += 1;
+        let ms = timing.read_ms(ctx, timed).await?;
+        let mut labels = vec!["init".to_string()];
+        for b in 0..=max_bounces {
+            labels.push(format!("prepare {b}"));
+            labels.push(format!("intersect {b}"));
+            labels.push(format!("shade {b}"));
+        }
+        Ok(labels.into_iter().zip(ms).collect())
+    }
+
     /// Mean radiance image (`rgb` per pixel, sum / sample count).
     pub async fn read_image(&self, ctx: &GpuContext) -> Result<Vec<f32>, GpuError> {
         Ok(self

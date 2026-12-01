@@ -117,6 +117,10 @@ mod web {
             0 => PathTracerOptions::default(),
             1 => PathTracerOptions::preview(),
             2 => PathTracerOptions::ray_traced(),
+            3 => PathTracerOptions {
+                wavefront: true,
+                ..PathTracerOptions::default()
+            },
             _ => {
                 return Err(JsError::new(
                     "mode must be 0 (full), 1 (preview) or 2 (ray-traced)",
@@ -370,6 +374,22 @@ mod web {
                 (sum[1] / n) as f32,
                 (sum[2] / n) as f32,
             ])
+        }
+
+        /// Time one sample pass by pass (wavefront mode, 3). Returns one line per
+        /// pass: "<label> <ms> ms". Needs timestamp-query support.
+        #[wasm_bindgen(js_name = timeSample)]
+        pub async fn time_sample(&mut self) -> Result<String, JsError> {
+            let rows = self
+                .renderer
+                .time_wavefront_sample(&self.ctx)
+                .await
+                .map_err(js_err)?;
+            Ok(rows
+                .iter()
+                .map(|(name, ms)| format!("{name} {ms:.4} ms"))
+                .collect::<Vec<_>>()
+                .join("\n"))
         }
 
         /// Samples accumulated so far.
