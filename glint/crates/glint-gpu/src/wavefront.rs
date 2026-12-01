@@ -16,7 +16,7 @@ use wgpu::util::DeviceExt;
 use crate::{GpuContext, GpuError, kernel};
 
 /// Bytes per path state (`PathState` in `wavefront.wgsl`).
-pub const PATH_STATE_BYTES: u64 = 96;
+pub const PATH_STATE_BYTES: u64 = 192;
 /// Storage buffers per stage needed by the wavefront passes.
 pub const REQUIRED_STORAGE_BUFFERS: u32 = 11;
 

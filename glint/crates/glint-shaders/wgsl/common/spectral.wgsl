@@ -68,3 +68,55 @@ fn spec_factor(c: vec3<f32>, l: vec4<f32>) -> vec4<f32> {
     }
     return out;
 }
+
+// Uplifting table (CPU twin glint_spectral::ratio_table / ratio_lookup). Entries live in the
+// aux buffer after the scene data, starting at the vec4 index stored in aux[0].w. Grid of
+// RATIO_N points per axis over (k, a, b, z): k = largest channel, a and b = the other two
+// channels as ratios to it, z = the largest channel; nodes use cosine spacing.
+const RATIO_N: u32 = 13u;
+const SPEC_PI: f32 = 3.14159265358979;
+
+fn warp_inverse(x: f32) -> f32 {
+    return acos(clamp(1.0 - 2.0 * clamp(x, 0.0, 1.0), -1.0, 1.0)) / SPEC_PI;
+}
+
+// Sigmoid-polynomial coefficients (c0, c1, c2) reproducing the RGB colour `rgb` under white light.
+fn ratio_lookup(rgb: vec3<f32>) -> vec3<f32> {
+    let c = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var k = 0u;
+    if (c.y > c[k]) {
+        k = 1u;
+    }
+    if (c.z > c[k]) {
+        k = 2u;
+    }
+    let z = c[k];
+    var p = vec3<f32>(0.0);
+    if (z > 1e-6) {
+        p = vec3<f32>(c[(k + 1u) % 3u] / z, c[(k + 2u) % 3u] / z, z);
+    }
+    let n = RATIO_N;
+    let scale = f32(n - 1u);
+    var base = vec3<u32>(0u);
+    var frac = vec3<f32>(0.0);
+    for (var d = 0u; d < 3u; d++) {
+        let u = warp_inverse(p[d]) * scale;
+        let b = min(u32(floor(u)), n - 2u);
+        base[d] = b;
+        frac[d] = u - f32(b);
+    }
+    let toff = u32(aux[0].w);
+    var out = vec3<f32>(0.0);
+    for (var corner = 0u; corner < 8u; corner++) {
+        var w = 1.0;
+        let b0 = base.x + (corner & 1u);
+        let b1 = base.y + ((corner >> 1u) & 1u);
+        let b2 = base.z + ((corner >> 2u) & 1u);
+        w *= select(1.0 - frac.x, frac.x, (corner & 1u) == 1u);
+        w *= select(1.0 - frac.y, frac.y, ((corner >> 1u) & 1u) == 1u);
+        w *= select(1.0 - frac.z, frac.z, ((corner >> 2u) & 1u) == 1u);
+        let idx = toff + ((k * n + b0) * n + b1) * n + b2;
+        out += w * aux[idx].xyz;
+    }
+    return out;
+}

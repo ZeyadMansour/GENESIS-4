@@ -202,20 +202,10 @@ pub struct GpuMaterial {
     /// Padding.
     /// Index of refraction for transmission.
     pub ior: f32,
-    /// Padding.
     /// 1 = smooth glass (transmission), 0 = opaque.
     pub transmission: f32,
     /// Cauchy B coefficient in µm² (0 = no dispersion).
     pub cauchy_b: f32,
-    /// Sigmoid-polynomial coefficients of the albedo spectrum (spectral mode, glint_spectral::uplift).
-    /// Uplifting coefficient c0.
-    pub spec0: f32,
-    /// Uplifting coefficient c1.
-    pub spec1: f32,
-    /// Uplifting coefficient c2.
-    pub spec2: f32,
-    /// Padding.
-    pub _p3: f32,
 }
 
 /// Per-vertex attributes of a triangle corner, 3 per triangle in triangle order.
@@ -262,7 +252,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathParams>(), 80);
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
-        assert_eq!(std::mem::size_of::<GpuMaterial>(), 80);
+        assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
         assert_eq!(std::mem::size_of::<VertexAttr>(), 48);
         assert_eq!(std::mem::size_of::<GpuEmitter>(), 16);
     }

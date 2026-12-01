@@ -17,6 +17,7 @@
 #include "common/rng.wgsl"
 #include "common/trace.wgsl"
 #include "common/bsdf.wgsl"
+#include "common/spectral.wgsl"
 
 struct GpuEmitter {
     tri: u32,
@@ -40,6 +41,16 @@ struct PathState {
     hit_index: u32,
     hit_material: u32,
     hit_inst: u32,
+    // Spectral state (FLAG_SPECTRAL); see pathtrace.wgsl for the meaning of each field.
+    lam: vec4<f32>,
+    tp: vec4<f32>,
+    pre: vec4<f32>,
+    post: vec4<f32>,
+    wl: vec4<f32>,
+    disp: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 struct Selector {
@@ -109,6 +120,15 @@ fn wf_init(@builtin(global_invocation_id) gid: vec3<u32>) {
         1.0 - (f32(py) + jy) / f32(params.height) * 2.0,
     );
     var s: PathState;
+    s.lam = vec4<f32>(550.0);
+    if ((params.flags & FLAG_SPECTRAL) != 0u) {
+        s.lam = hero_wavelengths(rng_next(&rng));
+    }
+    s.tp = vec4<f32>(1.0);
+    s.pre = vec4<f32>(0.0);
+    s.post = vec4<f32>(0.0);
+    s.wl = vec4<f32>(1.0);
+    s.disp = 0u;
     s.dir = normalize(
         camera.forward
         + camera.right * (ndc.x * camera.aspect * camera.tan_half_fov)
@@ -154,6 +174,17 @@ fn wf_intersect(@builtin(global_invocation_id) gid: vec3<u32>) {
     paths[p] = s;
 }
 
+// Route one radiance contribution (grey c, per-wavelength vertex factor m) to the path's
+// spectral accumulators; see spec_add in pathtrace.wgsl.
+fn spec_add_w(s: ptr<function, PathState>, c: f32, m: vec4<f32>) {
+    let v = vec4<f32>(c) * (*s).tp * m;
+    if ((*s).disp != 0u) {
+        (*s).post += v * (*s).wl;
+    } else {
+        (*s).pre += v;
+    }
+}
+
 // One bounce for one path. Returns true if the path continues.
 fn shade_path(p: u32) -> bool {
     var s = paths[p];
@@ -169,6 +200,7 @@ fn shade_path(p: u32) -> bool {
 
     let nee_on = (params.flags & FLAG_NEE) != 0u;
     let env_map = (params.flags & FLAG_ENVMAP) != 0u;
+    let spectral = (params.flags & FLAG_SPECTRAL) != 0u;
     let env_prob = params.env_prob;
     let area_on = nee_on && params.emitter_count > 0u && env_prob < 1.0;
     let env_on = nee_on && env_map && env_prob > 0.0;
@@ -182,16 +214,27 @@ fn shade_path(p: u32) -> bool {
                 w = mis_power(s.prev_pdf, env_prob * env_pdf(s.dir));
             }
             s.rad += s.thr * env_radiance_dir(s.dir) * w;
+            spec_add_w(&s, s.thr.x * env_radiance_dir(s.dir).x * w, vec4<f32>(1.0));
         } else {
             s.rad += s.thr * params.env;
+            spec_add_w(&s, s.thr.x * params.env.x, vec4<f32>(1.0));
         }
         alive = false;
     } else {
         let p_hit = s.org + s.dir * hit.t;
         let ng = hit_normal(hit, p_hit);
         let lod = texture_lod(hit, p_hit, ng, s.dir);
-        let mat = material_at(hit, p_hit, lod);
+        let mat_in = material_at(hit, p_hit, lod);
+        var mat = mat_in;
         let front = dot(ng, s.dir) < 0.0;
+        // Smooth glass is specular: no light sampling at this vertex.
+        let glass = mat_in.transmission > 0.5;
+        // Spectral mode: the albedo colour is applied per wavelength (af); the BSDF uses white.
+        var af = vec4<f32>(1.0);
+        if (spectral && !glass) {
+            af = spec_factor(ratio_lookup(mat_in.albedo), s.lam);
+            mat.albedo = vec3<f32>(1.0);
+        }
 
         if (front && any(mat.emission > vec3<f32>(0.0))) {
             var w = 1.0;
@@ -203,6 +246,7 @@ fn shade_path(p: u32) -> bool {
                 w = mis_power(s.prev_pdf, p_light);
             }
             s.rad += s.thr * mat.emission * w;
+            spec_add_w(&s, s.thr.x * mat.emission.x * w, vec4<f32>(1.0));
         }
 
         if (bounce == params.max_bounces) {
@@ -214,7 +258,7 @@ fn shade_path(p: u32) -> bool {
             let b = cross(n, t);
             let wo = vec3<f32>(dot(-s.dir, t), dot(-s.dir, b), dot(-s.dir, n));
 
-            if (area_on) {
+            if (area_on && !glass) {
                 let u = rng_next(&rng) * params.light_area;
                 let ei = pick_emitter(u, params.emitter_count);
                 let tri = triangles[emitters[ei].tri];
@@ -237,12 +281,14 @@ fn shade_path(p: u32) -> bool {
                         let f = bsdf_eval(mat, wo, wi);
                         let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
                         let p_bsdf = bsdf_pdf(mat, wo, wi);
-                        s.rad += s.thr * f * cos_s * le * mis_power(p_light, p_bsdf) / p_light;
+                        let c = s.thr * f * cos_s * le * mis_power(p_light, p_bsdf) / p_light;
+                        s.rad += c;
+                        spec_add_w(&s, s.thr.x * f.x * cos_s * le.x * mis_power(p_light, p_bsdf) / p_light, af);
                     }
                 }
             }
 
-            if (env_on) {
+            if (env_on && !glass) {
                 let e1 = rng_next(&rng);
                 let e2 = rng_next(&rng);
                 let es = env_sample(e1, e2);
@@ -255,6 +301,7 @@ fn shade_path(p: u32) -> bool {
                         let f = bsdf_eval(mat, wo, wi);
                         let p_bsdf = bsdf_pdf(mat, wo, wi);
                         s.rad += s.thr * f * cos_s * es.rgb * mis_power(p_env, p_bsdf) / p_env;
+                        spec_add_w(&s, s.thr.x * f.x * cos_s * es.rgb.x * mis_power(p_env, p_bsdf) / p_env, af);
                     }
                 }
             }
@@ -262,15 +309,30 @@ fn shade_path(p: u32) -> bool {
             let u1 = rng_next(&rng);
             let u2 = rng_next(&rng);
             let uc = rng_next(&rng);
-            let bs = bsdf_sample(mat, wo, u1, u2, uc);
+            var bs: BsdfSample;
+            if (glass) {
+                // Dispersion: the Cauchy index at the hero wavelength (spectral mode only).
+                let dispersive = spectral && mat.cauchy_b > 0.0;
+                let ior_eff = select(mat.ior, cauchy_ior(mat.ior, mat.cauchy_b, s.lam.x), dispersive);
+                let eta = select(1.0 / ior_eff, ior_eff, front);
+                bs = glass_sample(wo, eta, u1);
+                // The first dispersive interaction keeps the hero wavelength only.
+                if (dispersive && s.disp == 0u) {
+                    s.disp = 1u;
+                    s.wl = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+                }
+            } else {
+                bs = bsdf_sample(mat, wo, u1, u2, uc);
+            }
             if (!bs.valid) {
                 alive = false;
             } else {
-                s.thr = s.thr * bs.f * bs.wi.z / bs.pdf;
-                s.prev_pdf = bs.pdf;
+                s.thr = s.thr * bs.f * abs(bs.wi.z) / bs.pdf;
+                s.tp = s.tp * af;
+                s.prev_pdf = select(bs.pdf, 1e15, glass);
                 s.prev_pos = p_hit;
                 s.dir = bs.wi.x * t + bs.wi.y * b + bs.wi.z * n;
-                s.org = p_hit + n * RAY_EPS;
+                s.org = p_hit + select(n, -n, bs.wi.z < 0.0) * RAY_EPS;
                 let peak = max(s.thr.x, max(s.thr.y, s.thr.z));
                 if (peak <= 0.0) {
                     alive = false;
@@ -279,6 +341,7 @@ fn shade_path(p: u32) -> bool {
                     if (rng_next(&rng) >= q) {
                         alive = false;
                     } else {
+                        // The path weight is throughput × tp; dividing the grey part once is enough.
                         s.thr = s.thr / q;
                     }
                 }
@@ -293,12 +356,23 @@ fn shade_path(p: u32) -> bool {
 }
 
 fn wf_accumulate(s: PathState) {
+    var rgb = s.rad;
+    if ((params.flags & FLAG_SPECTRAL) != 0u) {
+        // Hero-wavelength estimate of XYZ, as in the megakernel's final step.
+        let range = LAMBDA_MAX - LAMBDA_MIN;
+        var xyz = vec3<f32>(0.0);
+        for (var i = 0u; i < 4u; i++) {
+            let w_post = select(0.25, 1.0, s.disp != 0u);
+            xyz += cie_xyz(s.lam[i]) * (s.pre[i] * 0.25 + s.post[i] * w_post);
+        }
+        rgb = spectral_xyz_to_rgb(xyz * range / CMF_NORM_Y);
+    }
     var acc = accum[s.pixel];
     if (params.frame_index == 0u) {
         acc = vec4<f32>(0.0);
     }
-    if (all(s.rad == s.rad)) {
-        acc += vec4<f32>(s.rad, 1.0);
+    if (all(rgb == rgb)) {
+        acc += vec4<f32>(rgb, 1.0);
     } else {
         acc += vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }

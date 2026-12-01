@@ -392,6 +392,7 @@ dependencies = [
  "glint-core",
  "glint-io",
  "glint-shaders",
+ "glint-spectral",
  "log",
  "pollster",
  "thiserror",

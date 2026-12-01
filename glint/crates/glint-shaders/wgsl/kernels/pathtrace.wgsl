@@ -182,7 +182,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Spectral mode: the albedo colour is applied per wavelength (af); the BSDF uses white.
         var af = vec4<f32>(1.0);
         if (spectral && mat_in.transmission < 0.5) {
-            af = spec_factor(vec3<f32>(mat_in.spec0, mat_in.spec1, mat_in.spec2), SPEC_LAMBDA);
+            af = spec_factor(ratio_lookup(mat_in.albedo), SPEC_LAMBDA);
             mat.albedo = vec3<f32>(1.0);
         }
         let front = dot(ng, dir) < 0.0;

@@ -1244,3 +1244,186 @@ fn spectral_glass_over_diffuse_matches_rgb() {
     eprintln!("glass over diffuse: spectral {s:.4} rgb {r:.4}");
     assert!((s / r - 1.0).abs() < 0.01, "spectral {s} vs rgb {r}");
 }
+
+/// Textured spectral material: a coloured base-colour texture under a uniform environment of 1
+/// reads back its colour (a single diffuse bounce), in spectral mode and in RGB mode.
+#[test]
+fn spectral_textured_albedo_matches_rgb() {
+    let Some(ctx) = ctx() else { return };
+    let size = glint_core::settings::TEXTURE_SIZE_PX as usize;
+    let target = [0.8f32, 0.3, 0.2];
+    // Texels are sRGB-encoded; encode the linear target.
+    let enc = |l: f32| {
+        let s = if l <= 0.003_130_8 {
+            12.92 * l
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round() as u8
+    };
+    let texel = [enc(target[0]), enc(target[1]), enc(target[2]), 255];
+    let tex: Vec<u8> = (0..size * size).flat_map(|_| texel).collect();
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 3.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let m = scene.add_material([1.0; 3], [0.0; 3]);
+    scene.materials[m as usize].base_tex = Some(0);
+    scene.base_textures.push(tex);
+    let v = [
+        [-1.0f32, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    scene.triangles.push(glint_core::Triangle {
+        tan: None,
+        v: [v[0], v[1], v[2]],
+        material: m,
+        n: None,
+        uv: Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+    });
+    scene.triangles.push(glint_core::Triangle {
+        tan: None,
+        v: [v[0], v[2], v[3]],
+        material: m,
+        n: None,
+        uv: Some([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+    });
+    scene.environment = [1.0; 3];
+    let centre = |img: &[f32], w: u32, h: u32| {
+        let mut acc = [0.0f64; 3];
+        let mut n = 0.0f64;
+        for y in h / 2 - 8..h / 2 + 8 {
+            for x in w / 2 - 8..w / 2 + 8 {
+                let o = 3 * (y * w + x) as usize;
+                for c in 0..3 {
+                    acc[c] += img[o + c] as f64;
+                }
+                n += 1.0;
+            }
+        }
+        acc.map(|a| (a / n) as f32)
+    };
+    let spectral = render(
+        &ctx,
+        &scene,
+        (32, 32, 6),
+        1024,
+        PathTracerOptions {
+            max_bounces: 2,
+            spectral: true,
+            ..Default::default()
+        },
+    );
+    let rgb = render(
+        &ctx,
+        &scene,
+        (32, 32, 6),
+        64,
+        PathTracerOptions {
+            max_bounces: 2,
+            ..Default::default()
+        },
+    );
+    let s = centre(&spectral, 32, 32);
+    let r = centre(&rgb, 32, 32);
+    eprintln!("textured albedo: spectral {s:?}, rgb {r:?}, target {target:?}");
+    for c in 0..3 {
+        assert!(
+            (s[c] - target[c]).abs() < 0.02,
+            "spectral channel {c}: {s:?}"
+        );
+        assert!((r[c] - target[c]).abs() < 0.02, "rgb channel {c}: {r:?}");
+    }
+}
+
+/// Wavefront with glass and spectral transport: a dispersive glass sphere under a uniform
+/// environment must still average 1.
+#[test]
+fn wavefront_spectral_dispersive_furnace() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = spectral_edge_scene(0.0148, false);
+    scene.environment = [1.0; 3];
+    let img = render(
+        &ctx,
+        &scene,
+        (32, 32, 5),
+        1024,
+        PathTracerOptions {
+            max_bounces: 64,
+            spectral: true,
+            wavefront: true,
+            ..Default::default()
+        },
+    );
+    let mean = metrics::mean_rgb(&img);
+    eprintln!("wavefront spectral dispersive furnace: mean {mean:?}");
+    for (c, m) in mean.iter().enumerate() {
+        assert!((m - 1.0).abs() < 0.03, "channel {c}: {m} (all {mean:?})");
+    }
+}
+
+/// The wavefront and the megakernel agree on spectral transport through glass over a diffuse
+/// backdrop (both with Russian roulette on).
+#[test]
+fn wavefront_spectral_matches_megakernel() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 5.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let back = scene.add_material([0.8, 0.3, 0.2], [0.0; 3]);
+    let glass = scene.add_dispersive_glass(1.5046, 0.0042);
+    scene.add_quad_facing(
+        [
+            [-10.0, -10.0, -3.0],
+            [10.0, -10.0, -3.0],
+            [10.0, 10.0, -3.0],
+            [-10.0, 10.0, -3.0],
+        ],
+        [0.0, 0.0, 5.0],
+        back,
+    );
+    scene.add_sphere([0.0; 3], 1.0, glass);
+    scene.environment = [1.0; 3];
+    let opts = |wavefront| PathTracerOptions {
+        max_bounces: 16,
+        spectral: true,
+        wavefront,
+        ..Default::default()
+    };
+    let mega = render(&ctx, &scene, (64, 64, 3), 512, opts(false));
+    let wf = render(&ctx, &scene, (64, 64, 3), 512, opts(true));
+    let disk = |img: &[f32]| {
+        let mut acc = [0.0f64; 3];
+        let mut n = 0.0;
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let dx = x as f32 + 0.5 - 32.0;
+                let dy = y as f32 + 0.5 - 32.0;
+                if dx * dx + dy * dy < 20.0 * 20.0 {
+                    let o = 3 * (y * 64 + x) as usize;
+                    for c in 0..3 {
+                        acc[c] += img[o + c] as f64;
+                    }
+                    n += 1.0;
+                }
+            }
+        }
+        acc.map(|v| v / n)
+    };
+    let m = disk(&mega);
+    let w = disk(&wf);
+    eprintln!("disk: megakernel {m:?}, wavefront {w:?}");
+    for c in 0..3 {
+        assert!(
+            (w[c] / m[c] - 1.0).abs() < 0.02,
+            "channel {c}: wavefront {w:?} vs megakernel {m:?}"
+        );
+    }
+}

@@ -94,6 +94,15 @@ impl PathTracerOptions {
     }
 }
 
+/// Aux data with the spectral uplifting table appended. `aux[0].w` holds the table's
+/// offset in vec4 entries (the shader reads it there).
+fn spectral_aux(aux: &[[f32; 4]]) -> Vec<[f32; 4]> {
+    let mut out = aux.to_vec();
+    out[0][3] = out.len() as f32;
+    out.extend_from_slice(glint_spectral::ratio_table_cached());
+    out
+}
+
 /// GPU path tracer for one scene and image size.
 pub struct PathTracer {
     settings: RenderSettings,
@@ -256,10 +265,13 @@ impl PathTracer {
             // Spectral transport: coloured diffuse albedo is uplifted per wavelength (exact for
             // diffuse). Emission, metals, the environment and textures must be grey or absent.
             let grey = |c: [f32; 3]| c[0] == c[1] && c[1] == c[2];
+            // Textured albedo is uplifted per hit (the table covers any colour). Emission and
+            // metallic-roughness textures are not: emission must be grey, and metallic-roughness
+            // textures can make a surface metal per texel.
             let textured = scene
                 .materials
                 .iter()
-                .any(|m| m.base_tex.is_some() || m.emissive_tex.is_some() || m.mr_tex.is_some());
+                .any(|m| m.emissive_tex.is_some() || m.mr_tex.is_some());
             if !scene
                 .materials
                 .iter()
@@ -269,7 +281,7 @@ impl PathTracer {
                 || textured
             {
                 return Err(GpuError::Validation(
-                    "spectral mode needs grey emission and metals, a constant environment and no textures"
+                    "spectral mode needs grey emission and metals, no emissive or metallic-roughness textures, and a constant environment"
                         .into(),
                 ));
             }
@@ -293,7 +305,13 @@ impl PathTracer {
         });
         let nodes = storage(device, "bvh-nodes", &gpu.nodes);
         let tris = storage(device, "triangles", &gpu.triangles);
-        let aux = storage(device, "aux", &gpu.aux);
+        // Spectral mode appends the uplifting table to the aux buffer; its offset goes in the header.
+        let aux_data = if opts.spectral {
+            spectral_aux(&gpu.aux)
+        } else {
+            gpu.aux.clone()
+        };
+        let aux = storage(device, "aux", &aux_data);
         let mats = storage(device, "materials", &gpu.materials);
         let emitters = storage(device, "emitters", &gpu.emitters);
         let vattrs = storage(device, "vertex-attrs", &gpu.vertex_attrs);
@@ -549,11 +567,7 @@ impl PathTracer {
 
         // Wavefront passes need more storage buffers than the megakernel: use them only
         // where the adapter allows it (WebGPU baseline is 8; the wavefront needs 11).
-        // Glass (smooth dielectric) is handled by the megakernel only: scenes with glass fall back to it.
-        let has_glass = scene.materials.iter().any(|m| m.transmission > 0.5);
         let wavefront = if opts.wavefront
-            && !has_glass
-            && !opts.spectral
             && ctx.caps.limits.max_storage_buffers_per_shader_stage
                 >= crate::wavefront::REQUIRED_STORAGE_BUFFERS
         {

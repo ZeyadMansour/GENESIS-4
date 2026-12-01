@@ -875,10 +875,6 @@ impl Scene {
                     ior: m.ior,
                     transmission: m.transmission,
                     cauchy_b: m.cauchy_b,
-                    spec0: glint_spectral::uplift(m.albedo)[0],
-                    spec1: glint_spectral::uplift(m.albedo)[1],
-                    spec2: glint_spectral::uplift(m.albedo)[2],
-                    _p3: 0.0,
                 })
                 .collect(),
             vertex_attrs,
