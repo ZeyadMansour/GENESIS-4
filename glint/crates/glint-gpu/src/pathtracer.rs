@@ -805,6 +805,75 @@ impl PathTracer {
             .collect())
     }
 
+    /// Time one megakernel sample split into `split` × `split` sub-passes per tile,
+    /// each in its own submission with its own timestamp pair. Checks whether the
+    /// per-pass timestamps add up to the wall-clock time of the whole kernel.
+    pub async fn time_megakernel_split(
+        &mut self,
+        ctx: &GpuContext,
+        split: u32,
+    ) -> Result<Vec<(String, f64)>, GpuError> {
+        let split = split.max(1);
+        let mut subs: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for &(x, y, w, h) in &self.tiles {
+            for j in 0..split {
+                for i in 0..split {
+                    let (x0, x1) = (x + i * w / split, x + (i + 1) * w / split);
+                    let (y0, y1) = (y + j * h / split, y + (j + 1) * h / split);
+                    if x1 > x0 && y1 > y0 {
+                        subs.push((x0, y0, x1 - x0, y1 - y0));
+                    }
+                }
+            }
+        }
+        let n = subs.len() as u32;
+        let timing = crate::timing::PassTiming::new(ctx, n)?;
+        let g = glint_core::settings::IMAGE_WORKGROUP_SIZE;
+        for (k, &(x, y, w, h)) in subs.iter().enumerate() {
+            let p = PathParams {
+                frame_index: self.frame_index,
+                tile_x: x,
+                tile_y: y,
+                tile_w: w,
+                tile_h: h,
+                ..self.base_params
+            };
+            // Every sub-pass reuses parameter slot 0, so each is written, then submitted.
+            let mut slot = vec![0u8; self.stride];
+            slot[..std::mem::size_of::<PathParams>()].copy_from_slice(bytemuck::bytes_of(&p));
+            ctx.queue.write_buffer(&self.params_buf, 0, &slot);
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("megakernel-split"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("pathtrace-sub"),
+                    timestamp_writes: Some(timing.writes(k as u32)),
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[0]);
+                pass.dispatch_workgroups(w.div_ceil(g), h.div_ceil(g), 1);
+            }
+            ctx.queue.submit([enc.finish()]);
+        }
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("megakernel-split-resolve"),
+            });
+        timing.resolve(&mut enc, n);
+        ctx.queue.submit([enc.finish()]);
+        self.frame_index += 1;
+        let ms = timing.read_ms(ctx, n).await?;
+        Ok(subs
+            .iter()
+            .zip(ms)
+            .map(|(&(x, y, w, h), m)| (format!("sub ({x},{y}) {w}x{h}"), m))
+            .collect())
+    }
+
     /// Time one sample in whichever mode is active (wavefront passes or megakernel tiles).
     pub async fn time_sample(&mut self, ctx: &GpuContext) -> Result<Vec<(String, f64)>, GpuError> {
         if self.wavefront.is_some() {

@@ -389,6 +389,22 @@ mod web {
                 .join("\n"))
         }
 
+        /// Time one megakernel sample split into `split` × `split` sub-passes per
+        /// tile. Returns one line per sub-pass: "<label> <ms> ms".
+        #[wasm_bindgen(js_name = timeSampleSplit)]
+        pub async fn time_sample_split(&mut self, split: u32) -> Result<String, JsError> {
+            let rows = self
+                .renderer
+                .time_megakernel_split(&self.ctx, split)
+                .await
+                .map_err(js_err)?;
+            Ok(rows
+                .iter()
+                .map(|(name, ms)| format!("{name} {ms:.4} ms"))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+
         /// Samples accumulated so far.
         #[wasm_bindgen(getter)]
         pub fn samples(&self) -> u32 {
