@@ -29,6 +29,7 @@ const USAGE: &str = "usage: glint <info|selftest|hello|render|compare|scene-dump
             --width W --height H --spp N --bounces N --tile T --brute --no-nee\n\
             --gltf FILE (glTF scene, framed with an overhead light; --light L --env E)\n\
             --tonemap clamp|aces\n\
+            --hdri FILE.hdr (equirectangular environment, importance sampled) | --sky\n\
             --out FILE.png --pfm FILE.pfm\n\
   compare:  TEST.pfm REF.pfm\n\
   scene-dump: NAME [--width W --height H --bounces N]\n\
@@ -150,7 +151,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             Ok(true)
         }
         "render" => {
-            let (name, scene) = match args.opt("--gltf") {
+            let (name, mut scene) = match args.opt("--gltf") {
                 Some(path) => {
                     let mut g = glint_io::gltf::load(path).map_err(|e| e.to_string())?;
                     let light: f32 = args.get("--light", 40.0)?;
@@ -167,10 +168,22 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     (name, scene)
                 }
             };
+            if let Some(path) = args.opt("--hdri") {
+                scene.envmap = Some(glint_io::hdr::read_hdr(path).map_err(|e| e.to_string())?);
+            } else if args.has("--sky") {
+                // Sun high in the sky, towards +x and +z (procedural clear sky).
+                scene.envmap = Some(glint_core::envmap::EnvMap::procedural_sky(
+                    512,
+                    256,
+                    [0.5, 0.8, 0.3],
+                    40.0,
+                ));
+            }
             let tonemap = match args.get("--tonemap", "clamp".to_string())?.as_str() {
                 "clamp" => glint_io::Tonemap::Clamp,
                 "aces" => glint_io::Tonemap::Aces,
-                other => return Err(format!("unknown tonemap '{other}' (clamp|aces)")),
+                "agx" => glint_io::Tonemap::Agx,
+                other => return Err(format!("unknown tonemap '{other}' (clamp|aces|agx)")),
             };
             let d = RenderSettings::default();
             let settings = RenderSettings {

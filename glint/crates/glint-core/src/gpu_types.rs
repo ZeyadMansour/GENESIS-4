@@ -107,8 +107,8 @@ pub struct PathParams {
     pub emitter_count: u32,
     /// Total area of all emissive triangles (scene units squared).
     pub light_area: f32,
-    /// Padding.
-    pub _p0: u32,
+    /// Probability of choosing the environment map for light sampling (0 without a map).
+    pub env_prob: f32,
     /// Padding.
     pub _p1: u32,
 }
@@ -120,6 +120,8 @@ impl PathParams {
     pub const FLAG_NEE: u32 = 2;
     /// Owen-scrambled Sobol sampling (otherwise per-dimension hash randomness).
     pub const FLAG_SOBOL: u32 = 4;
+    /// An environment map is bound (replaces the constant environment).
+    pub const FLAG_ENVMAP: u32 = 8;
 }
 
 /// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.

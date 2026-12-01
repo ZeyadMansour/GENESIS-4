@@ -132,6 +132,8 @@ pub struct Scene {
     pub normal_textures: Vec<Vec<u8>>,
     /// Emissive textures (sRGB), each `TEXTURE_SIZE_PX` square, RGBA8.
     pub emissive_textures: Vec<Vec<u8>>,
+    /// Optional equirectangular environment map; replaces `environment` when set.
+    pub envmap: Option<crate::envmap::EnvMap>,
 }
 
 /// Flattened, GPU-ready scene data.
@@ -167,6 +169,8 @@ pub struct GpuScene {
     pub emissive_pixels: Vec<u8>,
     /// Number of emissive-texture layers.
     pub emissive_layers: u32,
+    /// Flat environment-map layout (see `EnvMap::to_floats`); empty without a map.
+    pub env_floats: Vec<f32>,
 }
 
 impl Scene {
@@ -182,6 +186,7 @@ impl Scene {
             mr_textures: Vec::new(),
             normal_textures: Vec::new(),
             emissive_textures: Vec::new(),
+            envmap: None,
         }
     }
 
@@ -542,6 +547,10 @@ impl Scene {
             normal_pixels: self.normal_textures.concat(),
             emissive_layers: self.emissive_textures.len() as u32,
             emissive_pixels: self.emissive_textures.concat(),
+            env_floats: self
+                .envmap
+                .as_ref()
+                .map_or_else(Vec::new, |e| e.to_floats()),
         }
     }
 

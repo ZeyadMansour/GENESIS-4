@@ -5,6 +5,7 @@
 //! 16-bit PNG.
 
 pub mod gltf;
+pub mod hdr;
 
 /// I/O failure.
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +45,9 @@ pub enum Tonemap {
     Clamp,
     /// ACES filmic curve (Narkowicz 2015 fit of the RRT+ODT), per channel.
     Aces,
+    /// AgX (Sobotka), the base look of Blender and three.js. Its output is already
+    /// display-encoded, so no sRGB transfer is applied.
+    Agx,
 }
 
 /// ACES filmic approximation (Narkowicz, "ACES Filmic Tone Mapping Curve", 2015).
@@ -52,18 +56,59 @@ pub fn aces_fit(x: f32) -> f32 {
     (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)
 }
 
+/// AgX inset matrix (Sobotka; constants as in the Blender and three.js AgX looks).
+pub const AGX_INSET: [[f32; 3]; 3] = [
+    [0.842_479_1, 0.078_433_6, 0.079_223_75],
+    [0.042_328_24, 0.878_468_6, 0.079_166_13],
+    [0.042_375_65, 0.078_433_6, 0.879_143],
+];
+/// AgX outset matrix, the inverse of the inset (checked by a test).
+pub const AGX_OUTSET: [[f32; 3]; 3] = [
+    [1.196_879, -0.098_020_88, -0.099_029_74],
+    [-0.052_896_85, 1.151_903, -0.098_961_18],
+    [-0.052_971_64, -0.098_043_45, 1.151_073_7],
+];
+const AGX_MIN_EV: f32 = -12.473_93;
+const AGX_MAX_EV: f32 = 4.026_069;
+
+fn mat_mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    // Row-major matrices as written above: out_r = Σ_c m[r][c] v[c].
+    [0, 1, 2].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2])
+}
+
+/// AgX display transform of linear RGB: inset, log2 encode over a fixed exposure
+/// range, sigmoid contrast fit, outset. Returns display-encoded values in [0, 1].
+pub fn agx_display(rgb: [f32; 3]) -> [f32; 3] {
+    let v = mat_mul(&AGX_INSET, rgb.map(|c| c.max(0.0)));
+    let v = v.map(|c| {
+        let log = c.max(1e-10).log2();
+        ((log - AGX_MIN_EV) / (AGX_MAX_EV - AGX_MIN_EV)).clamp(0.0, 1.0)
+    });
+    let v = v.map(agx_contrast);
+    mat_mul(&AGX_OUTSET, v).map(|c| c.clamp(0.0, 1.0))
+}
+
+/// Polynomial fit of the AgX default contrast curve on [0, 1].
+pub fn agx_contrast(x: f32) -> f32 {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x
+        - 0.00232
+}
+
 /// As [`resolve_accum_to_srgb8`] with an explicit tone mapping operator.
 pub fn resolve_accum_to_srgb8_with(accum: &[[f32; 4]], tm: Tonemap) -> Vec<u8> {
-    let map = |v: f32| match tm {
-        Tonemap::Clamp => v.clamp(0.0, 1.0),
-        Tonemap::Aces => aces_fit(v).clamp(0.0, 1.0),
-    };
     let mut out = Vec::with_capacity(accum.len() * 4);
     for px in accum {
         let n = px[3].max(1.0);
-        for c in &px[..3] {
-            let v = linear_to_srgb(map(c / n));
-            out.push((v * 255.0 + 0.5) as u8);
+        let lin = [px[0] / n, px[1] / n, px[2] / n];
+        let display: [f32; 3] = match tm {
+            Tonemap::Clamp => lin.map(|v| linear_to_srgb(v.clamp(0.0, 1.0))),
+            Tonemap::Aces => lin.map(|v| linear_to_srgb(aces_fit(v).clamp(0.0, 1.0))),
+            Tonemap::Agx => agx_display(lin),
+        };
+        for v in display {
+            out.push((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
         }
         out.push(255);
     }
@@ -182,6 +227,35 @@ mod tests {
         assert_eq!((w, h), (3, 2));
         assert_eq!(back, img);
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn agx_outset_inverts_inset() {
+        // Constants self-check: outset · inset ≈ I.
+        let identity = [[1.0f32, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for (r, row) in identity.iter().enumerate() {
+            for (c, &want) in row.iter().enumerate() {
+                let acc: f32 = (0..3).map(|k| AGX_OUTSET[r][k] * AGX_INSET[k][c]).sum();
+                assert!((acc - want).abs() < 2e-3, "[{r}][{c}] = {acc}");
+            }
+        }
+    }
+
+    #[test]
+    fn agx_is_monotonic_on_grey_and_bounded() {
+        let mut prev = -1.0f32;
+        for i in 1..200 {
+            let x = i as f32 * 0.05;
+            let v = agx_display([x, x, x])[1];
+            assert!(
+                v >= prev - 1e-4 && (0.0..=1.0).contains(&v),
+                "x {x}: {v} after {prev}"
+            );
+            prev = v;
+        }
+        // Mid grey (0.18) lands near the middle of the display range, not at an extreme.
+        let mid = agx_display([0.18, 0.18, 0.18])[1];
+        assert!((0.3..0.7).contains(&mid), "mid grey maps to {mid}");
     }
 
     #[test]

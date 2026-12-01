@@ -1,24 +1,32 @@
 // kernels/pathtrace.wgsl
 // M2 path tracer: unidirectional path tracing with next-event estimation (NEE)
-// to area emitters, multiple importance sampling (power heuristic) against
-// BSDF sampling, principled GGX/Lambert BSDF (common/bsdf.wgsl) and Russian
-// roulette. One invocation = one pixel of one tile = one progressive sample.
+// to area emitters and to an optional environment map, multiple importance
+// sampling (power heuristic) against BSDF sampling, principled GGX/Lambert BSDF
+// with multiple-scattering compensation (common/bsdf.wgsl), Russian roulette.
+// One invocation = one pixel of one tile = one progressive sample.
 //
-// Estimator. At each non-emitting vertex with BSDF f and incident light Le
-// sampled uniformly by area over all emitters (pdf_l = dist² / (cosθ_l · A)):
-//   NEE:        L += β · f · cosθ_s · Le · w_l / pdf_l,   w_l = p_l² / (p_l² + p_b²)
-// A BSDF-sampled ray that hits a triangle emitter adds β · Le · w_b with
-//   w_b = p_b² / (p_b² + p_l²), where p_l is the area-sampling density of that
-// hit from the previous vertex. Camera-visible emitters and spheres (not in the
-// emitter list) use weight 1. Environment: BSDF sampling only (weight 1).
+// Light selection. With an environment map, NEE picks the map with probability
+// env_prob and an emitter with probability (1 - env_prob) (PathParams). Densities
+// per strategy, all solid-angle:
+//   area:  p_a = (1 - env_prob) · dist² / (cosθ_l · A)     (A = total emitter area)
+//   env:   p_e = env_prob · env_pdf(dir)                    (common/trace.wgsl)
+//   BSDF:  p_b = bsdf pdf of the sampled direction
+// NEE adds β·f·cosθ·L·w/p with w = p²/(p² + q²) against the BSDF density q; a
+// BSDF-sampled ray that hits an emitter (or escapes to the map) adds its radiance
+// with the complementary weight. Camera-visible emitters, spheres, and the constant
+// environment use weight 1.
 //
-// Inputs:  common/trace.wgsl bindings 0..5 (params, camera, BVH, triangles,
-//          spheres, materials); @6 accum (read-write); @7 emitters.
+// Sampler dimensions per bounce, in fixed order (each branch is static per
+// dispatch, so the sequence is deterministic): area NEE (3, if area sampling runs),
+// environment NEE (2, if map sampling runs), BSDF (3), Russian roulette (1).
+//
+// Inputs:  common/trace.wgsl bindings 0..5, 8..16 (see there); @6 accum (read-write);
+//          @7 emitters.
 // Outputs: accum[pixel] = (frame_index == 0 ? 0 : accum[pixel]) + (L, 1).
-// Invariants: each invocation writes only its own pixel; a dispatch covers at
-// most one tile (bounded work per submission).
-// Sources: Veach & Guibas 1995 (MIS, power heuristic); Shirley et al. 1996
-// (area sampling); Heitz 2018 and Walter et al. 2007 (BSDF).
+// Invariants: each invocation writes only its own pixel; a dispatch covers at most one tile.
+// Sources: Veach & Guibas 1995 (MIS, power heuristic); Shirley et al. 1996 (area
+// sampling); Pharr et al. PBR 4th ed. §13 (environment sampling); Heitz 2018 and
+// Walter et al. 2007 (BSDF).
 
 #include "common/rng.wgsl"
 #include "common/trace.wgsl"
@@ -70,6 +78,12 @@ fn pick_emitter(u: f32, count: u32) -> u32 {
     return lo;
 }
 
+// Environment radiance along a direction (texel lookup, as used by env_pdf).
+fn env_radiance_dir(d: vec3<f32>) -> vec3<f32> {
+    let t = env_texel(d);
+    return env_radiance_at(t.x, t.y);
+}
+
 @compute @workgroup_size(IMAGE_WORKGROUP_SIZE, IMAGE_WORKGROUP_SIZE)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.tile_w || gid.y >= params.tile_h) {
@@ -97,17 +111,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
     var org = camera.origin;
 
-    let use_nee = (params.flags & FLAG_NEE) != 0u && params.emitter_count > 0u;
+    let nee_on = (params.flags & FLAG_NEE) != 0u;
+    let env_map = (params.flags & FLAG_ENVMAP) != 0u;
+    let env_prob = params.env_prob;
+    // Static per dispatch: these decide which random numbers are drawn.
+    let area_on = nee_on && params.emitter_count > 0u && env_prob < 1.0;
+    let env_on = nee_on && env_map && env_prob > 0.0;
+
     var throughput = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
-    // The previous BSDF-sampled vertex, used for MIS on emitter hits.
+    // The previous BSDF-sampled vertex and that sample's density, for MIS on hits.
     var prev_pos = vec3<f32>(0.0);
     var prev_pdf = 0.0;
 
     for (var bounce = 0u; bounce <= params.max_bounces; bounce++) {
         let hit = intersect_scene(org, dir, T_MAX);
         if (hit.kind == KIND_MISS) {
-            radiance += throughput * params.env;
+            if (env_map) {
+                var w = 1.0;
+                if (env_on && bounce > 0u) {
+                    w = mis_power(prev_pdf, env_prob * env_pdf(dir));
+                }
+                radiance += throughput * env_radiance_dir(dir) * w;
+            } else {
+                radiance += throughput * params.env;
+            }
             break;
         }
         let p = org + dir * hit.t;
@@ -116,14 +144,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let mat = material_at(hit, p, lod);
         let front = dot(ng, dir) < 0.0;
 
-        // Emission, from the front side only.
+        // Emission from the front side, MIS-weighted against area NEE when reached by BSDF sampling.
         if (front && any(mat.emission > vec3<f32>(0.0))) {
             var w = 1.0;
-            if (use_nee && bounce > 0u && hit.kind == KIND_TRIANGLE) {
+            if (nee_on && bounce > 0u && hit.kind == KIND_TRIANGLE) {
                 let d = p - prev_pos;
                 let dist2 = dot(d, d);
                 let cos_l = max(abs(dot(ng, dir)), 1e-8);
-                let p_light = dist2 / (cos_l * params.light_area);
+                let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
                 w = mis_power(prev_pdf, p_light);
             }
             radiance += throughput * mat.emission * w;
@@ -132,15 +160,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
 
-        // Shading frame facing the incoming ray; interpolated normals when present.
+        // Shading frame facing the incoming ray; interpolated and mapped normals.
         let ns = normal_mapped(hit, p, shading_normal(hit, p, ng), mat, lod);
         let n = select(-ns, ns, front);
         let t = tangent_of(n);
         let b = cross(n, t);
         let wo = vec3<f32>(dot(-dir, t), dot(-dir, b), dot(-dir, n));
 
-        // Next-event estimation towards an area-sampled emitter point.
-        if (use_nee) {
+        // Area NEE (dims: 3).
+        if (area_on) {
             let u = rng_next(&rng) * params.light_area;
             let ei = pick_emitter(u, params.emitter_count);
             let tri = triangles[emitters[ei].tri];
@@ -161,15 +189,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let le = emission_at_bary(emitters[ei].tri, vec3<f32>(1.0 - s, s * (1.0 - r2), s * r2), tri.material);
                     let wi = vec3<f32>(dot(wi_w, t), dot(wi_w, b), dot(wi_w, n));
                     let f = bsdf_eval(mat, wo, wi);
-                    let p_light = dist2 / (cos_l * params.light_area);
+                    let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
                     let p_bsdf = bsdf_pdf(mat, wo, wi);
-                    let w = mis_power(p_light, p_bsdf);
-                    radiance += throughput * f * cos_s * le * w / p_light;
+                    radiance += throughput * f * cos_s * le * mis_power(p_light, p_bsdf) / p_light;
                 }
             }
         }
 
-        // BSDF sampling for the continuation ray.
+        // Environment NEE (dims: 2).
+        if (env_on) {
+            let e1 = rng_next(&rng);
+            let e2 = rng_next(&rng);
+            let es = env_sample(e1, e2);
+            let p_env = env_prob * es.pdf;
+            let cos_s = dot(n, es.dir);
+            if (p_env > 0.0 && cos_s > 0.0) {
+                let sh = intersect_scene(p + n * RAY_EPS, es.dir, T_MAX);
+                if (sh.kind == KIND_MISS) {
+                    let wi = vec3<f32>(dot(es.dir, t), dot(es.dir, b), dot(es.dir, n));
+                    let f = bsdf_eval(mat, wo, wi);
+                    let p_bsdf = bsdf_pdf(mat, wo, wi);
+                    radiance += throughput * f * cos_s * es.rgb * mis_power(p_env, p_bsdf) / p_env;
+                }
+            }
+        }
+
+        // BSDF sampling for the continuation ray (dims: 3).
         let u1 = rng_next(&rng);
         let u2 = rng_next(&rng);
         let uc = rng_next(&rng);
@@ -183,6 +228,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dir = bs.wi.x * t + bs.wi.y * b + bs.wi.z * n;
         org = p + n * RAY_EPS;
 
+        // Russian roulette (dims: 1).
         let peak = max(throughput.x, max(throughput.y, throughput.z));
         if (peak <= 0.0) {
             break;

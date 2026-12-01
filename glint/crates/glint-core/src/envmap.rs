@@ -67,26 +67,21 @@ impl EnvMap {
             let _ = i;
             luminance(rgb[j * w + i]).max(0.0) * theta.sin()
         };
-        let mut row_sums = vec![0.0f32; h];
-        for j in 0..h {
-            for i in 0..w {
-                row_sums[j] += weight(j, i);
-            }
-        }
+        let row_sums: Vec<f32> = (0..h).map(|j| (0..w).map(|i| weight(j, i)).sum()).collect();
         let total: f32 = row_sums.iter().sum();
         assert!(total > 0.0, "environment map is black");
         let f = total / (w * h) as f32;
 
         let mut marginal = vec![0.0f32; h + 1];
-        for j in 0..h {
-            marginal[j + 1] = marginal[j] + row_sums[j] / total;
+        for (j, &rs) in row_sums.iter().enumerate() {
+            marginal[j + 1] = marginal[j] + rs / total;
         }
         let mut conditional = vec![0.0f32; h * (w + 1)];
-        for j in 0..h {
+        for (j, &row_sum) in row_sums.iter().enumerate() {
             let base = j * (w + 1);
             for i in 0..w {
                 conditional[base + i + 1] =
-                    conditional[base + i] + weight(j, i) / row_sums[j].max(f32::MIN_POSITIVE);
+                    conditional[base + i] + weight(j, i) / row_sum.max(f32::MIN_POSITIVE);
             }
             // Pin the last entry exactly to 1 so rounding cannot leave a gap.
             conditional[base + w] = 1.0;

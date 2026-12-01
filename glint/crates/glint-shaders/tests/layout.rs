@@ -71,7 +71,7 @@ fn shared_structs() -> Vec<Shared> {
                 offset_of!(PathParams, flags),
                 offset_of!(PathParams, emitter_count),
                 offset_of!(PathParams, light_area),
-                offset_of!(PathParams, _p0),
+                offset_of!(PathParams, env_prob),
                 offset_of!(PathParams, _p1),
             ],
         },

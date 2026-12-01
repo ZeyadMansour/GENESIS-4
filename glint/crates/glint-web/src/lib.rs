@@ -84,6 +84,7 @@ mod web {
             };
             let opts = PathTracerOptions {
                 present_format: Some(format),
+                present_aces: true,
                 use_bvh: !brute_force,
                 ..Default::default()
             };

@@ -621,3 +621,64 @@ fn sobol_has_lower_error_than_hash_sampling() {
     eprintln!("rmse at 64 spp: sobol {es:.5}, hash {eh:.5}");
     assert!(es < 0.85 * eh, "sobol {es} should beat hash {eh}");
 }
+
+/// An environment map of constant radiance 1 is the white furnace again: a convex
+/// albedo-0.5 sphere must read 0.5 at its centre and 1 everywhere else. This
+/// exercises environment NEE, escape MIS and the shadow rays together.
+#[test]
+fn uniform_environment_map_is_a_white_furnace() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::furnace_sphere(0.5);
+    scene.envmap = Some(glint_core::envmap::EnvMap::new(
+        64,
+        32,
+        vec![[1.0; 3]; 64 * 32],
+    ));
+    let (w, h) = (32u32, 32u32);
+    let img = render(&ctx, &scene, (w, h, 5), 256, Default::default());
+    let centre = px(&img, w, 16, 16)[0];
+    let corner = px(&img, w, 0, 0)[0];
+    eprintln!("env furnace: centre {centre:.4} (0.5), corner {corner:.4} (1)");
+    assert!((centre - 0.5).abs() < 0.01, "centre {centre}");
+    assert!((corner - 1.0).abs() < 1e-3, "corner {corner}");
+}
+
+/// NEE to a non-uniform sky (sun disc) agrees with BSDF-only sampling. Both are
+/// unbiased, so the means must match; NEE is far less noisy, and the sun is found
+/// by the shadow rays and the MIS weights rather than by luck.
+#[test]
+fn sky_nee_matches_bsdf_only_sampling() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.5, 0.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, -1.0],
+        vfov_deg: 60.0,
+    });
+    let m = scene.add_material([0.6, 0.5, 0.4], [0.0; 3]);
+    let p = 6.0;
+    scene.add_quad([-p, 0.0, -p], [-p, 0.0, p], [p, 0.0, p], [p, 0.0, -p], m);
+    scene.envmap = Some(glint_core::envmap::EnvMap::procedural_sky(
+        128,
+        64,
+        [0.4, 0.8, 0.3],
+        40.0,
+    ));
+    let opts = |nee| PathTracerOptions {
+        max_bounces: 1,
+        use_nee: nee,
+        ..Default::default()
+    };
+    let with_nee = render(&ctx, &scene, (16, 16, 2), 512, opts(true));
+    let bsdf_only = render(&ctx, &scene, (16, 16, 2), 4096, opts(false));
+    let (a, b) = (metrics::mean_rgb(&with_nee), metrics::mean_rgb(&bsdf_only));
+    eprintln!("sky mean: nee {a:.4?}, bsdf-only {b:.4?}");
+    for c in 0..3 {
+        assert!(
+            (a[c] - b[c]).abs() < 0.03 * b[c].max(0.05),
+            "channel {c}: nee {} vs bsdf {}",
+            a[c],
+            b[c]
+        );
+    }
+}

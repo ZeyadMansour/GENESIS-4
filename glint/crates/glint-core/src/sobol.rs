@@ -22,21 +22,21 @@ pub const BITS: usize = 32;
 /// Direction numbers `V[dim][bit]`, each left-aligned in 32 bits.
 pub fn direction_numbers() -> Vec<[u32; BITS]> {
     let mut table = vec![[0u32; BITS]; DIMS];
-    for k in 0..BITS {
-        table[0][k] = 1u32 << (31 - k);
+    for (k, v) in table[0].iter_mut().enumerate() {
+        *v = 1u32 << (31 - k);
     }
     let polys = primitive_polynomials(DIMS - 1);
     for (d, &poly) in polys.iter().enumerate() {
         let dim = d + 1;
         let s = 31 - poly.leading_zeros() as usize; // degree
         // Coefficients a_1..a_{s-1}: bit (s - j) of the polynomial.
-        let a = |j: usize| ((poly >> (s - j)) & 1) as u32;
-        let mut m = vec![0u32; BITS + 1];
-        for i in 1..=s.min(BITS) {
+        let a = |j: usize| (poly >> (s - j)) & 1;
+        let mut m = [0u32; BITS + 1];
+        for (i, mi) in m.iter_mut().enumerate().take(s.min(BITS) + 1).skip(1) {
             // Deterministic odd initial value below 2^i.
             let seed =
                 (dim as u32).wrapping_mul(0x9e37_79b9) ^ (i as u32).wrapping_mul(0x85eb_ca6b);
-            m[i] = ((seed ^ (seed >> 15)) & ((1u32 << i) - 1)) | 1;
+            *mi = ((seed ^ (seed >> 15)) & ((1u32 << i) - 1)) | 1;
         }
         for i in s + 1..=BITS {
             let mut v = m[i - s] ^ (m[i - s] << s);

@@ -31,6 +31,8 @@ pub struct PathTracerOptions {
     pub use_bvh: bool,
     /// Generate mip chains for material textures and sample them (trilinear).
     pub mipmaps: bool,
+    /// Present with the ACES filmic curve instead of clamping (display path only).
+    pub present_aces: bool,
     /// Owen-scrambled Sobol sample sequence (default); off gives hash randomness.
     pub use_sobol: bool,
     /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
@@ -51,6 +53,7 @@ impl Default for PathTracerOptions {
             use_nee: true,
             mipmaps: true,
             use_sobol: true,
+            present_aces: false,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
         }
@@ -263,6 +266,17 @@ impl PathTracer {
             opts.mipmaps,
         );
         // Multiple-scattering compensation tables (glint-core/src/ms.rs).
+        // Environment map as flat floats, 4 per vec4 (empty buffers bind a zero dummy).
+        let env_vec4: Vec<[f32; 4]> = gpu
+            .env_floats
+            .chunks(4)
+            .map(|c| {
+                let mut v = [0.0f32; 4];
+                v[..c.len()].copy_from_slice(c);
+                v
+            })
+            .collect();
+        let env_buf = storage(device, "envmap", &env_vec4);
         // Sobol direction numbers (glint_core::sobol), 256 dimensions × 32 bits.
         let sobol_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sobol-dirs"),
@@ -310,6 +324,12 @@ impl PathTracer {
             mapped_at_creation: false,
         });
 
+        // Light-selection probability of the environment map (see the kernel header).
+        let env_prob = match (gpu.env_floats.is_empty(), gpu.emitters.is_empty()) {
+            (true, _) => 0.0,
+            (false, true) => 1.0,
+            (false, false) => 0.5,
+        };
         let base_params = PathParams {
             width: settings.width,
             height: settings.height,
@@ -336,10 +356,14 @@ impl PathTracer {
                 PathParams::FLAG_SOBOL
             } else {
                 0
+            }) | (if gpu.env_floats.is_empty() {
+                0
+            } else {
+                PathParams::FLAG_ENVMAP
             }),
             emitter_count: gpu.emitters.len() as u32,
             light_area: gpu.light_area,
-            _p0: 0,
+            env_prob,
             _p1: 0,
         };
 
@@ -368,6 +392,7 @@ impl PathTracer {
                 texture_entry(14),
                 bgl_entry(13, wgpu::BufferBindingType::Uniform, false),
                 bgl_entry(15, wgpu::BufferBindingType::Uniform, false),
+                bgl_entry(16, ro, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 11,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -455,14 +480,19 @@ impl PathTracer {
                     binding: 15,
                     resource: sobol_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: env_buf.as_entire_binding(),
+                },
             ],
         });
 
         let present = match opts.present_format {
             None => None,
-            Some(format) => {
-                Some(Self::build_present(ctx, &defines, format, &settings, &accum).await?)
-            }
+            Some(format) => Some(
+                Self::build_present(ctx, &defines, format, &settings, &accum, opts.present_aces)
+                    .await?,
+            ),
         };
 
         Ok(Self {
@@ -486,8 +516,12 @@ impl PathTracer {
         format: wgpu::TextureFormat,
         settings: &RenderSettings,
         accum: &wgpu::Buffer,
+        aces: bool,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), GpuError> {
         let mut d = defines.clone();
+        if aces {
+            d.flag("TONEMAP_ACES");
+        }
         if !format.is_srgb() {
             d.flag("OUTPUT_LINEAR_TO_SRGB");
         }

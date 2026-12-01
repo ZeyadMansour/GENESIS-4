@@ -99,13 +99,14 @@ struct PathParams {
     flags: u32,
     emitter_count: u32,
     light_area: f32,
-    _p0: u32,
+    env_prob: f32,
     _p1: u32,
 }
 
 const FLAG_USE_BVH: u32 = 1u;
 const FLAG_NEE: u32 = 2u;
 const FLAG_SOBOL: u32 = 4u;
+const FLAG_ENVMAP: u32 = 8u;
 
 @group(0) @binding(0) var<uniform> params: PathParams;
 @group(0) @binding(1) var<uniform> camera: CameraUniforms;
@@ -121,6 +122,8 @@ const FLAG_SOBOL: u32 = 4u;
 @group(0) @binding(14) var emissive_tex: texture_2d_array<f32>;
 // Multiple-scattering tables (glint-core/src/ms.rs), 1056 floats in vec4 entries.
 @group(0) @binding(13) var<uniform> ms_table: array<vec4<f32>, 264>;
+// Environment map floats (EnvMap::to_floats); a 1-element dummy without a map.
+@group(0) @binding(16) var<storage, read> envmap: array<vec4<f32>>;
 
 struct Hit {
     t: f32,
@@ -405,5 +408,95 @@ fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial, lod: f
     let uv = surface_uv(hit, p);
     let c = textureSampleLevel(normal_tex, tex_sampler, uv, mat.normal_tex, lod).rgb * 2.0 - 1.0;
     return normalize(t * c.x + b * c.y + ns * c.z);
+}
+
+// ---- Environment map (glint_core::envmap; flat layout from EnvMap::to_floats) ----
+// Header floats: [W, H, cdf_base, F]; texel k (k = j*W + i) at float 4 + 4k = (r, g, b, lum);
+// marginal CDF at cdf_base (H+1 entries); conditional CDFs (W+1 per row) after it.
+const PI_F: f32 = 3.14159265358979;
+
+fn env_f(i: u32) -> f32 {
+    return envmap[i >> 2u][i & 3u];
+}
+
+// Largest k < len-1 with cdf[base + k] <= u; mirrors glint_core::envmap::search.
+fn env_search(base: u32, len: u32, u: f32) -> u32 {
+    var lo = 0u;
+    var hi = len - 1u;
+    while (lo + 1u < hi) {
+        let mid = (lo + hi) / 2u;
+        if (env_f(base + mid) <= u) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn env_remap(u: f32, lo: f32, hi: f32) -> f32 {
+    if (hi > lo) {
+        return clamp((u - lo) / (hi - lo), 0.0, 0.999999);
+    }
+    return 0.0;
+}
+
+// Texel (i, j) containing direction d.
+fn env_texel(d: vec3<f32>) -> vec2<u32> {
+    let v = acos(clamp(d.y, -1.0, 1.0)) / PI_F;
+    var u = atan2(d.z, d.x) / (2.0 * PI_F);
+    if (u < 0.0) {
+        u = u + 1.0;
+    }
+    u = min(u, 0.999999);
+    let w = u32(env_f(0u));
+    let h = u32(env_f(1u));
+    return vec2<u32>(min(u32(u * f32(w)), w - 1u), min(u32(v * f32(h)), h - 1u));
+}
+
+fn env_radiance_at(i: u32, j: u32) -> vec3<f32> {
+    let w = u32(env_f(0u));
+    let k = 4u + 4u * (j * w + i);
+    return vec3<f32>(env_f(k), env_f(k + 1u), env_f(k + 2u));
+}
+
+// Solid-angle density of env_sample in direction d.
+fn env_pdf(d: vec3<f32>) -> f32 {
+    let t = env_texel(d);
+    let w = u32(env_f(0u));
+    let lum = env_f(4u + 4u * (t.y * w + t.x) + 3u);
+    return lum / (env_f(3u) * 2.0 * PI_F * PI_F);
+}
+
+fn env_dir_from_uv(u: f32, v: f32) -> vec3<f32> {
+    let phi = 2.0 * PI_F * u;
+    let theta = PI_F * v;
+    let s = sin(theta);
+    return vec3<f32>(s * cos(phi), cos(theta), s * sin(phi));
+}
+
+struct EnvSample {
+    dir: vec3<f32>,
+    pdf: f32,
+    rgb: vec3<f32>,
+}
+
+// Importance-sample the map (piecewise constant over texels, weighted by lum·sinθ).
+fn env_sample(u1: f32, u2: f32) -> EnvSample {
+    let w = u32(env_f(0u));
+    let h = u32(env_f(1u));
+    let cdf = u32(env_f(2u));
+    let j = min(env_search(cdf, h + 1u, u1), h - 1u);
+    let eta = env_remap(u1, env_f(cdf + j), env_f(cdf + j + 1u));
+    let row = cdf + (h + 1u) + j * (w + 1u);
+    let i = min(env_search(row, w + 1u, u2), w - 1u);
+    let xi = env_remap(u2, env_f(row + i), env_f(row + i + 1u));
+    let u = (f32(i) + xi) / f32(w);
+    let v = (f32(j) + eta) / f32(h);
+    var out: EnvSample;
+    out.dir = env_dir_from_uv(u, v);
+    out.pdf = env_pdf(out.dir);
+    out.rgb = env_radiance_at(i, j);
+    return out;
 }
 
