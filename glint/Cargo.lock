@@ -428,6 +428,7 @@ dependencies = [
  "console_log",
  "glint-core",
  "glint-gpu",
+ "glint-io",
  "js-sys",
  "log",
  "wasm-bindgen",

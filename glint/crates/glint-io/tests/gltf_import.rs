@@ -174,3 +174,35 @@ fn zero_light_framing_adds_no_occluding_panel() {
     g.frame(4.0, 0.5);
     assert_eq!(g.scene.triangles.len(), before + 2);
 }
+
+/// The in-memory loader (used by the browser build) must produce the same scene
+/// as the path loader. Asset-gated.
+#[test]
+fn load_from_memory_matches_path_load() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/assets/Sponza");
+    let gltf = dir.join("Sponza.gltf");
+    if !gltf.exists() {
+        return;
+    }
+    let mut resources = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let p = entry.unwrap().path();
+        if !p.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()) != Some("gltf") {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            resources.insert(name, std::fs::read(&p).unwrap());
+        }
+    }
+    let json = std::fs::read(&gltf).unwrap();
+    let mem = glint_io::gltf::load_from_memory(&json, &resources).unwrap();
+    let path = glint_io::gltf::load(&gltf).unwrap();
+    assert_eq!(mem.scene.triangles.len(), path.scene.triangles.len());
+    assert_eq!(mem.scene.materials.len(), path.scene.materials.len());
+    assert_eq!(
+        mem.scene.base_textures.len(),
+        path.scene.base_textures.len()
+    );
+    assert_eq!(mem.bounds_min, path.bounds_min);
+}

@@ -44,6 +44,47 @@ mod web {
             brute_force: bool,
             preview: bool,
         ) -> Result<GlintWeb, JsError> {
+            Self::with_scene(canvas, Scene::cornell_box(), seed, brute_force, preview).await
+        }
+
+        /// Create the engine on a glTF scene. `json` is glTF JSON or a GLB. External
+        /// resources (buffers, images) are given as `names[i]`, each `lengths[i]`
+        /// bytes long, with all bytes concatenated in `data`. The camera is framed
+        /// with no panel light and a constant environment of 0.5.
+        #[wasm_bindgen(js_name = createGltf)]
+        pub async fn create_gltf(
+            canvas: web_sys::HtmlCanvasElement,
+            preview: bool,
+            json: Vec<u8>,
+            names: Vec<String>,
+            lengths: Vec<u32>,
+            data: Vec<u8>,
+        ) -> Result<GlintWeb, JsError> {
+            if names.len() != lengths.len() {
+                return Err(JsError::new("names and lengths differ in length"));
+            }
+            let mut resources = std::collections::HashMap::new();
+            let mut at = 0usize;
+            for (name, len) in names.into_iter().zip(lengths) {
+                let end = at + len as usize;
+                let bytes = data
+                    .get(at..end)
+                    .ok_or_else(|| JsError::new("resource data is shorter than its lengths"))?;
+                resources.insert(name, bytes.to_vec());
+                at = end;
+            }
+            let mut g = glint_io::gltf::load_from_memory(&json, &resources).map_err(js_err)?;
+            g.frame(0.0, 0.5);
+            Self::with_scene(canvas, g.scene, 1, false, preview).await
+        }
+
+        async fn with_scene(
+            canvas: web_sys::HtmlCanvasElement,
+            scene: Scene,
+            seed: u32,
+            brute_force: bool,
+            preview: bool,
+        ) -> Result<GlintWeb, JsError> {
             use glint_gpu::wgpu;
             let (width, height) = (canvas.width().max(1), canvas.height().max(1));
             let instance = GpuContext::create_instance();
@@ -95,7 +136,7 @@ mod web {
                 use_bvh: !brute_force,
                 ..base
             };
-            let renderer = PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts)
+            let renderer = PathTracer::new(&ctx, &scene, settings, opts)
                 .await
                 .map_err(js_err)?;
             Ok(GlintWeb {

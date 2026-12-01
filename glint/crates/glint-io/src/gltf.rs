@@ -126,7 +126,73 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
     let base = path.parent();
     let buffers = gltf::import_buffers(&file.document, base, file.blob)?;
     let images = gltf::import_images(&file.document, base, &buffers)?;
+    build(
+        &file.document,
+        &buffers,
+        &images,
+        &path.display().to_string(),
+    )
+}
 
+/// Load glTF JSON (or a GLB) from memory. External buffers and images are looked
+/// up by their relative URI in `resources`. The browser build has no filesystem,
+/// so it loads through this path.
+pub fn load_from_memory(
+    json: &[u8],
+    resources: &HashMap<String, Vec<u8>>,
+) -> Result<GltfScene, GltfError> {
+    let file = gltf::Gltf::from_slice(json)?;
+    let buffers = file
+        .document
+        .buffers()
+        .map(|b| -> Result<gltf::buffer::Data, GltfError> {
+            Ok(gltf::buffer::Data(match b.source() {
+                gltf::buffer::Source::Bin => file.blob.clone().ok_or(gltf::Error::MissingBlob)?,
+                gltf::buffer::Source::Uri(uri) => resource(resources, uri)?,
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let images = file
+        .document
+        .images()
+        .map(|img| -> Result<gltf::image::Data, GltfError> {
+            let bytes = match img.source() {
+                gltf::image::Source::View { view, .. } => {
+                    let b = &buffers[view.buffer().index()].0;
+                    b[view.offset()..view.offset() + view.length()].to_vec()
+                }
+                gltf::image::Source::Uri { uri, .. } => resource(resources, uri)?,
+            };
+            let rgba = image::load_from_memory(&bytes)
+                .map_err(|e| gltf::Error::Io(std::io::Error::other(e)))?
+                .to_rgba8();
+            let (width, height) = rgba.dimensions();
+            Ok(gltf::image::Data {
+                pixels: rgba.into_raw(),
+                format: gltf::image::Format::R8G8B8A8,
+                width,
+                height,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    build(&file.document, &buffers, &images, "<memory>")
+}
+
+fn resource(resources: &HashMap<String, Vec<u8>>, uri: &str) -> Result<Vec<u8>, GltfError> {
+    resources.get(uri).cloned().ok_or_else(|| {
+        GltfError::Gltf(gltf::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("missing resource {uri}"),
+        )))
+    })
+}
+
+fn build(
+    document: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    images: &[gltf::image::Data],
+    origin: &str,
+) -> Result<GltfScene, GltfError> {
     let mut scene = Scene::new(Camera {
         origin: [0.0, 0.0, 1.0],
         target: [0.0; 3],
@@ -152,10 +218,9 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
         })
     };
 
-    let roots: Vec<gltf::Node> = match file.document.default_scene() {
+    let roots: Vec<gltf::Node> = match document.default_scene() {
         Some(s) => s.nodes().collect(),
-        None => file
-            .document
+        None => document
             .scenes()
             .flat_map(|s| s.nodes().collect::<Vec<_>>())
             .collect(),
@@ -221,8 +286,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                         texture_for(&mut scene, t.texture().source().index(), TexKind::Emissive)
                     });
                     // KHR_materials_emissive_strength multiplies the emissive factor.
-                    let strength = file
-                        .document
+                    let strength = document
                         .as_json()
                         .materials
                         .get(m.index().unwrap_or(usize::MAX))
@@ -282,7 +346,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
         }
     }
     if scene.triangles.is_empty() {
-        return Err(GltfError::Empty(path.display().to_string()));
+        return Err(GltfError::Empty(origin.to_string()));
     }
     Ok(GltfScene {
         scene,
