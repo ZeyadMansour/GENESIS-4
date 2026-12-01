@@ -112,7 +112,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let p = org + dir * hit.t;
         let ng = hit_normal(hit, p);
-        let mat = materials[hit.material];
+        let mat = material_at(hit, p);
         let front = dot(ng, dir) < 0.0;
 
         // Emission, from the front side only.
@@ -131,8 +131,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
 
-        // Shading frame facing the incoming ray.
-        let n = select(-ng, ng, front);
+        // Shading frame facing the incoming ray; interpolated normals when present.
+        let ns = normal_mapped(hit, p, shading_normal(hit, p, ng), mat);
+        let n = select(-ns, ns, front);
         let t = tangent_of(n);
         let b = cross(n, t);
         let wo = vec3<f32>(dot(-dir, t), dot(-dir, b), dot(-dir, n));

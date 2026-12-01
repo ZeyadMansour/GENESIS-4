@@ -359,3 +359,51 @@ fn rough_conductor_sphere_matches_mitsuba_directional_albedo() {
         "centre albedo {mean}, expected 0.3115 ± 0.02"
     );
 }
+
+/// Texture path end to end: a unit quad whose base-colour texture is solid red,
+/// under a uniform environment of 1, must read exactly red. One bounce is
+/// enough, and cosine sampling makes the estimate exact for every sample.
+#[test]
+fn textured_quad_samples_base_colour_texture() {
+    let Some(ctx) = ctx() else { return };
+    let size = glint_core::settings::TEXTURE_SIZE_PX as usize;
+    let red: Vec<u8> = (0..size * size).flat_map(|_| [255u8, 0, 0, 255]).collect();
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 3.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let m = scene.add_material([1.0; 3], [0.0; 3]);
+    scene.materials[m as usize].base_tex = Some(0);
+    scene.base_textures.push(red);
+    scene.environment = [1.0; 3];
+    let v = [
+        [-1.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    scene.triangles.push(glint_core::Triangle {
+        v: [v[0], v[1], v[2]],
+        material: m,
+        n: None,
+        uv: Some([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]),
+    });
+    scene.triangles.push(glint_core::Triangle {
+        v: [v[0], v[2], v[3]],
+        material: m,
+        n: None,
+        uv: Some([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]),
+    });
+    let opts = PathTracerOptions {
+        max_bounces: 1,
+        ..Default::default()
+    };
+    let img = render(&ctx, &scene, (16, 16, 2), 8, opts);
+    let c = px(&img, 16, 8, 8);
+    assert!(
+        (c[0] - 1.0).abs() < 1e-3 && c[1].abs() < 1e-3 && c[2].abs() < 1e-3,
+        "{c:?}"
+    );
+}

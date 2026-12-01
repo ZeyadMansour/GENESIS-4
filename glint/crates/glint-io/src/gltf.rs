@@ -1,18 +1,22 @@
-//! glTF 2.0 import (M2). Loads triangle primitives with their node transforms
-//! and the metallic-roughness and emissive **factors**. Textures are not sampled
-//! yet: texture-driven materials render with their factor values only (see
-//! `docs/reports/M2.md`).
+//! glTF 2.0 import (M2). Loads triangle primitives with node transforms,
+//! per-vertex normals and texture coordinates, the metallic-roughness and
+//! base-colour **textures** (resampled to `TEXTURE_SIZE_PX`), and the
+//! metallic-roughness factors.
+//!
+//! Not yet read: emissive textures (an emissive factor whose texture is not
+//! sampled is dropped, since it would light the whole surface), normal maps,
+//! `KHR_materials_emissive_strength`.
 //!
 //! Spec: Khronos glTF 2.0 (https://registry.khronos.org/glTF/specs/2.0/).
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-use glint_core::{Camera, Scene, math::*};
+use glint_core::{Camera, Scene, Triangle, math::*, settings::TEXTURE_SIZE_PX};
 
 /// glTF import failure.
 #[derive(Debug, thiserror::Error)]
 pub enum GltfError {
-    /// Parsing or buffer loading failed.
+    /// Parsing or buffer/image loading failed.
     #[error("gltf: {0}")]
     Gltf(#[from] gltf::Error),
     /// The file has no triangle geometry.
@@ -20,9 +24,40 @@ pub enum GltfError {
     Empty(String),
 }
 
+/// Which material slot a texture feeds; decides its colour space and array.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TexKind {
+    Base,
+    MetallicRoughness,
+    Normal,
+}
+
+/// Loaded scene plus its world-space bounds.
+pub struct GltfScene {
+    /// Triangles, materials and textures. The camera and light are set by [`GltfScene::frame`].
+    pub scene: Scene,
+    /// Minimum corner of the world-space bounds.
+    pub bounds_min: Vec3,
+    /// Maximum corner of the world-space bounds.
+    pub bounds_max: Vec3,
+}
+
 /// Column-major 4×4 transform applied to points.
 fn transform_point(m: &[[f32; 4]; 4], p: Vec3) -> Vec3 {
     [0, 1, 2].map(|i| m[0][i] * p[0] + m[1][i] * p[1] + m[2][i] * p[2] + m[3][i])
+}
+
+/// Normal transform by the inverse transpose of the upper 3×3 block, via
+/// cofactors: `(b×c)·n_x + (c×a)·n_y + (a×b)·n_z`, where a, b, c are the columns.
+fn transform_normal(m: &[[f32; 4]; 4], n: Vec3) -> Vec3 {
+    let a = [m[0][0], m[0][1], m[0][2]];
+    let b = [m[1][0], m[1][1], m[1][2]];
+    let c = [m[2][0], m[2][1], m[2][2]];
+    let v = add(
+        add(scale(cross(b, c), n[0]), scale(cross(c, a), n[1])),
+        scale(cross(a, b), n[2]),
+    );
+    if length(v) > 0.0 { normalize(v) } else { n }
 }
 
 /// Determinant of the upper-left 3×3 block (negative means mirrored).
@@ -33,26 +68,58 @@ fn det3(m: &[[f32; 4]; 4]) -> f32 {
         + a(2, 0) * (a(0, 1) * a(1, 2) - a(1, 1) * a(0, 2))
 }
 
-/// Material key for deduplication (glTF material index, or the default).
-#[derive(PartialEq, Eq, Hash, Clone, Copy)]
-struct Key(Option<usize>);
-
-/// Loaded scene plus its world-space bounds.
-pub struct GltfScene {
-    /// Triangles and materials; the camera and lights are set by [`GltfScene::frame`].
-    pub scene: Scene,
-    /// Minimum corner of the world-space bounds.
-    pub bounds_min: Vec3,
-    /// Maximum corner of the world-space bounds.
-    pub bounds_max: Vec3,
+fn identity() -> [[f32; 4]; 4] {
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 }
 
-/// Load every triangle primitive of the default scene (or of all scenes if none
-/// is marked default). Non-triangle primitives are skipped.
+/// `a · b` for column-major matrices.
+fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] = (0..4).map(|k| a[k][r] * b[c][k]).sum();
+        }
+    }
+    out
+}
+
+/// Convert a decoded glTF image to RGBA8 at `TEXTURE_SIZE_PX` (triangle filter).
+/// Returns `None` for pixel formats we do not handle (16-bit, float).
+fn to_texture(img: &gltf::image::Data) -> Option<Vec<u8>> {
+    use gltf::image::Format;
+    let px = &img.pixels;
+    let rgba: Vec<u8> = match img.format {
+        Format::R8 => px.iter().flat_map(|&r| [r, r, r, 255]).collect(),
+        Format::R8G8 => px
+            .chunks_exact(2)
+            .flat_map(|c| [c[0], c[0], c[0], c[1]])
+            .collect(),
+        Format::R8G8B8 => px
+            .chunks_exact(3)
+            .flat_map(|c| [c[0], c[1], c[2], 255])
+            .collect(),
+        Format::R8G8B8A8 => px.clone(),
+        _ => return None,
+    };
+    let buf = image::RgbaImage::from_raw(img.width, img.height, rgba)?;
+    let t = TEXTURE_SIZE_PX;
+    let resized = image::imageops::resize(&buf, t, t, image::imageops::FilterType::Triangle);
+    Some(resized.into_raw())
+}
+
+/// Load the default scene (or every scene when none is marked default).
+/// Non-triangle primitives are skipped.
 pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
     let path = path.as_ref();
     let file = gltf::Gltf::open(path)?;
-    let buffers = gltf::import_buffers(&file.document, path.parent(), file.blob)?;
+    let base = path.parent();
+    let buffers = gltf::import_buffers(&file.document, base, file.blob)?;
+    let images = gltf::import_images(&file.document, base, &buffers)?;
 
     let mut scene = Scene::new(Camera {
         origin: [0.0, 0.0, 1.0],
@@ -60,8 +127,23 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
         up: [0.0, 1.0, 0.0],
         vfov_deg: 30.0,
     });
-    let mut materials: std::collections::HashMap<Key, u32> = Default::default();
+    // Textures are uploaded once per (image, target) and shared between materials.
+    let mut tex_cache: HashMap<(usize, TexKind), Option<u32>> = HashMap::new();
+    let mut material_ids: HashMap<Option<usize>, u32> = HashMap::new();
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+
+    let mut texture_for = |scene: &mut Scene, image: usize, kind: TexKind| -> Option<u32> {
+        *tex_cache.entry((image, kind)).or_insert_with(|| {
+            let px = to_texture(images.get(image)?)?;
+            let list = match kind {
+                TexKind::Base => &mut scene.base_textures,
+                TexKind::MetallicRoughness => &mut scene.mr_textures,
+                TexKind::Normal => &mut scene.normal_textures,
+            };
+            list.push(px);
+            Some((list.len() - 1) as u32)
+        })
+    };
 
     let roots: Vec<gltf::Node> = match file.document.default_scene() {
         Some(s) => s.nodes().collect(),
@@ -74,8 +156,7 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
     let mut stack: Vec<(gltf::Node, [[f32; 4]; 4])> =
         roots.into_iter().map(|n| (n, identity())).collect();
     while let Some((node, parent)) = stack.pop() {
-        let local = node.transform().matrix();
-        let world = mul(&parent, &local);
+        let world = mul(&parent, &node.transform().matrix());
         for child in node.children() {
             stack.push((child, world));
         }
@@ -90,46 +171,72 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                 continue;
             };
             let pos: Vec<Vec3> = positions.map(|p| transform_point(&world, p)).collect();
+            let normals: Option<Vec<Vec3>> = reader
+                .read_normals()
+                .map(|ns| ns.map(|n| transform_normal(&world, n)).collect());
+            let uvs: Option<Vec<[f32; 2]>> =
+                reader.read_tex_coords(0).map(|t| t.into_f32().collect());
             let idx: Vec<u32> = match reader.read_indices() {
                 Some(i) => i.into_u32().collect(),
                 None => (0..pos.len() as u32).collect(),
             };
-            let key = Key(prim.material().index());
-            let mat = match materials.get(&key) {
+
+            let key = prim.material().index();
+            let mat = match material_ids.get(&key) {
                 Some(&m) => m,
                 None => {
                     let m = prim.material();
                     let pbr = m.pbr_metallic_roughness();
                     let bc = pbr.base_color_factor();
-                    let emissive = m.emissive_factor();
+                    let base_tex = pbr.base_color_texture().and_then(|t| {
+                        texture_for(&mut scene, t.texture().source().index(), TexKind::Base)
+                    });
+                    let mr_tex = pbr.metallic_roughness_texture().and_then(|t| {
+                        texture_for(
+                            &mut scene,
+                            t.texture().source().index(),
+                            TexKind::MetallicRoughness,
+                        )
+                    });
+                    let normal_tex = m.normal_texture().and_then(|t| {
+                        texture_for(&mut scene, t.texture().source().index(), TexKind::Normal)
+                    });
                     let id = scene.materials.len() as u32;
                     scene.materials.push(glint_core::Material {
                         albedo: [bc[0], bc[1], bc[2]],
-                        // An emissive texture masks where light is emitted. Textures are
-                        // not sampled yet, so an emissive factor that is texture-masked
-                        // would light the whole surface: drop it until textures land.
-                        // KHR_materials_emissive_strength is not read yet either.
+                        // An emissive texture masks where light is emitted. Emissive
+                        // textures are not sampled yet, so the factor is dropped rather
+                        // than lighting the whole surface.
                         emission: if m.emissive_texture().is_some() {
                             [0.0; 3]
                         } else {
-                            emissive
+                            m.emissive_factor()
                         },
                         metallic: pbr.metallic_factor(),
                         roughness: pbr.roughness_factor(),
                         specular: 0.5,
+                        base_tex,
+                        mr_tex,
+                        normal_tex,
                     });
-                    materials.insert(key, id);
+                    material_ids.insert(key, id);
                     id
                 }
             };
+
             for tri in idx.chunks_exact(3) {
-                let mut v = [
-                    pos[tri[0] as usize],
-                    pos[tri[1] as usize],
-                    pos[tri[2] as usize],
-                ];
+                let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                let mut v = corners.map(|i| pos[i]);
+                let mut n = normals.as_ref().map(|ns| corners.map(|i| ns[i]));
+                let mut uv = uvs.as_ref().map(|t| corners.map(|i| t[i]));
                 if flip {
                     v.swap(1, 2);
+                    if let Some(n) = n.as_mut() {
+                        n.swap(1, 2);
+                    }
+                    if let Some(u) = uv.as_mut() {
+                        u.swap(1, 2);
+                    }
                 }
                 for p in &v {
                     for c in 0..3 {
@@ -137,9 +244,12 @@ pub fn load(path: impl AsRef<Path>) -> Result<GltfScene, GltfError> {
                         hi[c] = hi[c].max(p[c]);
                     }
                 }
-                scene
-                    .triangles
-                    .push(glint_core::Triangle { v, material: mat });
+                scene.triangles.push(Triangle {
+                    v,
+                    material: mat,
+                    n,
+                    uv,
+                });
             }
         }
     }
@@ -182,34 +292,13 @@ impl GltfScene {
     }
 }
 
-fn identity() -> [[f32; 4]; 4] {
-    [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
-/// `a · b` for column-major matrices.
-fn mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut out = [[0.0f32; 4]; 4];
-    for c in 0..4 {
-        for r in 0..4 {
-            out[c][r] = (0..4).map(|k| a[k][r] * b[c][k]).sum();
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn identity_and_mul() {
-        let m = mul(&identity(), &identity());
-        assert_eq!(m, identity());
+        assert_eq!(mul(&identity(), &identity()), identity());
         assert!((det3(&identity()) - 1.0).abs() < 1e-6);
     }
 
@@ -218,5 +307,18 @@ mod tests {
         let mut m = identity();
         m[0][0] = -1.0;
         assert!(det3(&m) < 0.0);
+    }
+
+    #[test]
+    fn normals_follow_inverse_transpose_under_nonuniform_scale() {
+        // Scale x by 2: the normal of the plane x + y = 0 (n = (1,1,0)/√2)
+        // becomes (1/2, 1, 0) direction, i.e. (1, 2, 0)/√5.
+        let mut m = identity();
+        m[0][0] = 2.0;
+        let n = transform_normal(&m, normalize([1.0, 1.0, 0.0]));
+        let want = normalize([1.0, 2.0, 0.0]);
+        for c in 0..3 {
+            assert!((n[c] - want[c]).abs() < 1e-5, "{n:?} vs {want:?}");
+        }
     }
 }

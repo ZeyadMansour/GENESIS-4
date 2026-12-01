@@ -267,6 +267,8 @@ mod tests {
             .map(|_| {
                 let c = r.vec(-5.0, 5.0);
                 Triangle {
+                    n: None,
+                    uv: None,
                     v: [0, 1, 2].map(|_| add(c, r.vec(-0.6, 0.6))),
                     material: 0,
                 }

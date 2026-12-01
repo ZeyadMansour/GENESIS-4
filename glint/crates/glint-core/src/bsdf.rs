@@ -381,7 +381,10 @@ mod tests {
     /// roughness 1.0 (alpha 1.0) → 0.3115, roughness √0.5 (alpha 0.5) → 0.6960.
     #[test]
     fn ggx_albedo_matches_mitsuba() {
-        let cases = [(1.0f32, 0.3115f64), (std::f32::consts::FRAC_1_SQRT_2, 0.6960)];
+        let cases = [
+            (1.0f32, 0.3115f64),
+            (std::f32::consts::FRAC_1_SQRT_2, 0.6960),
+        ];
         for (roughness, reference) in cases {
             let e = albedo(&mat(1.0, 1.0, roughness, 0.0), 1.0);
             assert!(

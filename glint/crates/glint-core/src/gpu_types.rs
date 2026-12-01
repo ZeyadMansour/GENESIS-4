@@ -203,12 +203,27 @@ pub struct GpuMaterial {
     pub roughness: f32,
     /// Dielectric specular strength (Disney); 0.5 ⇒ F0 = 0.04.
     pub specular: f32,
+    /// Base-colour texture layer, or -1 for none (sRGB array).
+    pub base_tex: i32,
+    /// Metallic-roughness texture layer, or -1 for none (linear array; G = roughness, B = metallic).
+    pub mr_tex: i32,
+    /// Tangent-space normal-map layer, or -1 for none (linear array).
+    pub normal_tex: i32,
+}
+
+/// Per-vertex attributes of a triangle corner, 3 per triangle in triangle order.
+/// WGSL twin: `VertexAttr`. 32 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct VertexAttr {
+    /// Shading normal (unit length; flat normal for flat-shaded triangles).
+    pub n: [f32; 3],
+    /// Texture coordinate u.
+    pub u: f32,
+    /// Texture coordinate v.
+    pub v: [f32; 2],
     /// Padding.
-    pub _p0: u32,
-    /// Padding.
-    pub _p1: u32,
-    /// Padding.
-    pub _p2: u32,
+    pub _p: [f32; 2],
 }
 
 /// Entry of the emissive-triangle list used for next-event estimation.
@@ -240,6 +255,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuSphere>(), 32);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 48);
+        assert_eq!(std::mem::size_of::<VertexAttr>(), 32);
         assert_eq!(std::mem::size_of::<GpuEmitter>(), 16);
     }
 }

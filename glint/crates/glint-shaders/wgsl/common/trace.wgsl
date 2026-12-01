@@ -56,15 +56,24 @@ struct GpuSphere {
 }
 
 // Principled material; CPU twin glint_core::gpu_types::GpuMaterial (48 bytes).
+// base_tex / mr_tex are layers of the base-colour / metallic-roughness arrays, -1 = none.
 struct GpuMaterial {
     albedo: vec3<f32>,
     metallic: f32,
     emission: vec3<f32>,
     roughness: f32,
     specular: f32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
+    base_tex: i32,
+    mr_tex: i32,
+    normal_tex: i32,
+}
+
+// Per-corner vertex attributes (3 per triangle); CPU twin glint_core::gpu_types::VertexAttr (32 bytes).
+struct VertexAttr {
+    n: vec3<f32>,
+    u: f32,
+    v: vec2<f32>,
+    _p: vec2<f32>,
 }
 
 struct PathParams {
@@ -97,6 +106,11 @@ const FLAG_NEE: u32 = 2u;
 @group(0) @binding(3) var<storage, read> triangles: array<GpuTriangle>;
 @group(0) @binding(4) var<storage, read> spheres: array<GpuSphere>;
 @group(0) @binding(5) var<storage, read> materials: array<GpuMaterial>;
+@group(0) @binding(8) var<storage, read> vattr: array<VertexAttr>;
+@group(0) @binding(9) var base_tex: texture_2d_array<f32>;
+@group(0) @binding(10) var mr_tex: texture_2d_array<f32>;
+@group(0) @binding(11) var tex_sampler: sampler;
+@group(0) @binding(12) var normal_tex: texture_2d_array<f32>;
 
 struct Hit {
     t: f32,
@@ -245,3 +259,96 @@ fn hit_normal(hit: Hit, p: vec3<f32>) -> vec3<f32> {
     let tri = triangles[hit.index];
     return normalize(cross(tri.e1, tri.e2));
 }
+
+// Barycentric coordinates (1 - b1 - b2, b1, b2) of point p on triangle hit.index.
+fn triangle_barycentrics(index: u32, p: vec3<f32>) -> vec3<f32> {
+    let tri = triangles[index];
+    let w = p - tri.v0;
+    let d00 = dot(tri.e1, tri.e1);
+    let d01 = dot(tri.e1, tri.e2);
+    let d11 = dot(tri.e2, tri.e2);
+    let d20 = dot(w, tri.e1);
+    let d21 = dot(w, tri.e2);
+    let denom = d00 * d11 - d01 * d01;
+    let b1 = (d11 * d20 - d01 * d21) / denom;
+    let b2 = (d00 * d21 - d01 * d20) / denom;
+    return vec3<f32>(1.0 - b1 - b2, b1, b2);
+}
+
+// Interpolated shading normal, on the same side as the geometric normal `ng`.
+// Spheres and degenerate interpolations return `ng`.
+fn shading_normal(hit: Hit, p: vec3<f32>, ng: vec3<f32>) -> vec3<f32> {
+    if (hit.kind != KIND_TRIANGLE) {
+        return ng;
+    }
+    let b = triangle_barycentrics(hit.index, p);
+    let a0 = vattr[3u * hit.index];
+    let a1 = vattr[3u * hit.index + 1u];
+    let a2 = vattr[3u * hit.index + 2u];
+    let ns = b.x * a0.n + b.y * a1.n + b.z * a2.n;
+    if (dot(ns, ns) < 1e-20) {
+        return ng;
+    }
+    let n = normalize(ns);
+    return select(-n, n, dot(n, ng) >= 0.0);
+}
+
+// Texture coordinates interpolated at p (zero for spheres and untextured triangles).
+fn surface_uv(hit: Hit, p: vec3<f32>) -> vec2<f32> {
+    if (hit.kind != KIND_TRIANGLE) {
+        return vec2<f32>(0.0);
+    }
+    let b = triangle_barycentrics(hit.index, p);
+    let a0 = vattr[3u * hit.index];
+    let a1 = vattr[3u * hit.index + 1u];
+    let a2 = vattr[3u * hit.index + 2u];
+    return b.x * vec2<f32>(a0.u, a0.v.x) + b.y * vec2<f32>(a1.u, a1.v.x) + b.z * vec2<f32>(a2.u, a2.v.x);
+}
+
+// Material with its textures applied: base colour multiplies the factor;
+// metallic-roughness: G = roughness, B = metallic (both multiply the factors).
+fn material_at(hit: Hit, p: vec3<f32>) -> GpuMaterial {
+    var m = materials[hit.material];
+    if (hit.kind != KIND_TRIANGLE) {
+        return m;
+    }
+    let uv = surface_uv(hit, p);
+    if (m.base_tex >= 0) {
+        m.albedo = m.albedo * textureSampleLevel(base_tex, tex_sampler, uv, m.base_tex, 0.0).rgb;
+    }
+    if (m.mr_tex >= 0) {
+        let mr = textureSampleLevel(mr_tex, tex_sampler, uv, m.mr_tex, 0.0);
+        m.roughness = m.roughness * mr.g;
+        m.metallic = m.metallic * mr.b;
+    }
+    return m;
+}
+
+// Tangent-space normal mapping (glTF convention: +y is "up" in the map, tangent
+// from the UV gradient of the triangle). `ns` is the interpolated shading normal.
+// Tangent frame is per triangle (flat); normal maps are applied only to triangles.
+fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial) -> vec3<f32> {
+    if (mat.normal_tex < 0 || hit.kind != KIND_TRIANGLE) {
+        return ns;
+    }
+    let tri = triangles[hit.index];
+    let a0 = vattr[3u * hit.index];
+    let a1 = vattr[3u * hit.index + 1u];
+    let a2 = vattr[3u * hit.index + 2u];
+    let uv0 = vec2<f32>(a0.u, a0.v.x);
+    let duv1 = vec2<f32>(a1.u, a1.v.x) - uv0;
+    let duv2 = vec2<f32>(a2.u, a2.v.x) - uv0;
+    let det = duv1.x * duv2.y - duv2.x * duv1.y;
+    if (abs(det) < 1e-12) {
+        return ns;
+    }
+    let r = 1.0 / det;
+    var t = (tri.e1 * duv2.y - tri.e2 * duv1.y) * r;
+    var b = (tri.e2 * duv1.x - tri.e1 * duv2.x) * r;
+    t = normalize(t - ns * dot(ns, t));
+    b = normalize(b - ns * dot(ns, b) - t * dot(t, b));
+    let uv = surface_uv(hit, p);
+    let c = textureSampleLevel(normal_tex, tex_sampler, uv, mat.normal_tex, 0.0).rgb * 2.0 - 1.0;
+    return normalize(t * c.x + b * c.y + ns * c.z);
+}
+

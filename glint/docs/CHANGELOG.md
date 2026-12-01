@@ -14,8 +14,10 @@
   `GpuEmitter`), all layout-tested.
 * Fixed during M2: Fresnel leaking into Lambert at grazing angles; texture-masked
   emission lighting a whole surface.
-* Not yet: wavefront, TLAS/instancing, textures, HDRI, Sobol, Sponza. See
-  `docs/reports/M2.md`.
+* Per-vertex shading normals, base-colour / metallic-roughness / normal-map
+  textures (1024² layers), tangent-space normal mapping; textured quad GPU test.
+* Not yet: wavefront, TLAS/instancing, emissive textures, HDRI, Sobol, Sponza.
+  See `docs/reports/M2.md`.
 
 ## M1 — Minimal path tracer (2026-12-01)
 

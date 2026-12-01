@@ -118,9 +118,19 @@ fn shared_structs() -> Vec<Shared> {
                 offset_of!(GpuMaterial, emission),
                 offset_of!(GpuMaterial, roughness),
                 offset_of!(GpuMaterial, specular),
-                offset_of!(GpuMaterial, _p0),
-                offset_of!(GpuMaterial, _p1),
-                offset_of!(GpuMaterial, _p2),
+                offset_of!(GpuMaterial, base_tex),
+                offset_of!(GpuMaterial, mr_tex),
+                offset_of!(GpuMaterial, normal_tex),
+            ],
+        },
+        Shared {
+            name: "VertexAttr",
+            size: size_of::<VertexAttr>(),
+            offsets: vec![
+                offset_of!(VertexAttr, n),
+                offset_of!(VertexAttr, u),
+                offset_of!(VertexAttr, v),
+                offset_of!(VertexAttr, _p),
             ],
         },
         Shared {

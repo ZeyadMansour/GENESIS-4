@@ -5,7 +5,9 @@
 
 use crate::{
     bvh,
-    gpu_types::{CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuSphere, GpuTriangle},
+    gpu_types::{
+        CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuSphere, GpuTriangle, VertexAttr,
+    },
     math::*,
 };
 
@@ -26,6 +28,12 @@ pub struct Material {
     pub roughness: f32,
     /// Dielectric specular strength (0 = pure Lambertian, the M1 model).
     pub specular: f32,
+    /// Index into [`Scene::base_textures`], if any.
+    pub base_tex: Option<u32>,
+    /// Index into [`Scene::mr_textures`], if any.
+    pub mr_tex: Option<u32>,
+    /// Index into [`Scene::normal_textures`] (tangent-space normal map), if any.
+    pub normal_tex: Option<u32>,
 }
 
 impl Material {
@@ -37,6 +45,9 @@ impl Material {
             metallic: 0.0,
             roughness: 0.5,
             specular: 0.0,
+            base_tex: None,
+            mr_tex: None,
+            normal_tex: None,
         }
     }
 }
@@ -48,6 +59,10 @@ pub struct Triangle {
     pub v: [Vec3; 3],
     /// Index into [`Scene::materials`].
     pub material: u32,
+    /// Per-vertex shading normals (smooth shading); `None` for flat shading.
+    pub n: Option<[Vec3; 3]>,
+    /// Per-vertex texture coordinates; `None` if the triangle is untextured.
+    pub uv: Option<[[f32; 2]; 3]>,
 }
 
 /// A sphere referencing a [`Material`] by index.
@@ -106,6 +121,12 @@ pub struct Scene {
     pub camera: Camera,
     /// Constant environment radiance seen by escaping rays.
     pub environment: Vec3,
+    /// Base-colour textures (sRGB), each `TEXTURE_SIZE_PX` square, RGBA8.
+    pub base_textures: Vec<Vec<u8>>,
+    /// Metallic-roughness textures (linear), each `TEXTURE_SIZE_PX` square, RGBA8.
+    pub mr_textures: Vec<Vec<u8>>,
+    /// Tangent-space normal maps (linear), each `TEXTURE_SIZE_PX` square, RGBA8.
+    pub normal_textures: Vec<Vec<u8>>,
 }
 
 /// Flattened, GPU-ready scene data.
@@ -123,6 +144,20 @@ pub struct GpuScene {
     pub spheres: Vec<GpuSphere>,
     /// Materials.
     pub materials: Vec<GpuMaterial>,
+    /// Three attributes per triangle, in triangle order.
+    pub vertex_attrs: Vec<VertexAttr>,
+    /// Base-colour texture layers, concatenated RGBA8 (may be empty).
+    pub base_pixels: Vec<u8>,
+    /// Number of base-colour layers.
+    pub base_layers: u32,
+    /// Metallic-roughness layers, concatenated RGBA8 (may be empty).
+    pub mr_pixels: Vec<u8>,
+    /// Number of metallic-roughness layers.
+    pub mr_layers: u32,
+    /// Normal-map layers, concatenated RGBA8 (may be empty).
+    pub normal_pixels: Vec<u8>,
+    /// Number of normal-map layers.
+    pub normal_layers: u32,
 }
 
 impl Scene {
@@ -134,6 +169,9 @@ impl Scene {
             spheres: Vec::new(),
             camera,
             environment: [0.0; 3],
+            base_textures: Vec::new(),
+            mr_textures: Vec::new(),
+            normal_textures: Vec::new(),
         }
     }
 
@@ -157,6 +195,9 @@ impl Scene {
             metallic,
             roughness,
             specular,
+            base_tex: None,
+            mr_tex: None,
+            normal_tex: None,
         });
         (self.materials.len() - 1) as u32
     }
@@ -165,10 +206,14 @@ impl Scene {
     /// side `cross(b-a, c-a)` points to.
     pub fn add_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, material: u32) {
         self.triangles.push(Triangle {
+            n: None,
+            uv: None,
             v: [a, b, c],
             material,
         });
         self.triangles.push(Triangle {
+            n: None,
+            uv: None,
             v: [a, c, d],
             material,
         });
@@ -371,7 +416,12 @@ impl Scene {
         for _ in 0..n {
             let c = [0, 1, 2].map(|_| next() * 10.0 - 5.0);
             let v = [0, 1, 2].map(|_| add(c, [0, 1, 2].map(|_| next() * 1.2 - 0.6)));
-            s.triangles.push(Triangle { v, material: m });
+            s.triangles.push(Triangle {
+                n: None,
+                uv: None,
+                v,
+                material: m,
+            });
         }
         s.environment = [1.0; 3];
         s
@@ -423,6 +473,22 @@ impl Scene {
                 });
             }
         }
+        // Per-corner attributes in the reordered triangle order. Flat triangles get
+        // their geometric normal at every corner, so shading is uniform.
+        let mut vertex_attrs = Vec::with_capacity(self.triangles.len() * 3);
+        for t in &tris {
+            let flat = normalize(cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0])));
+            for k in 0..3 {
+                let n = t.n.map_or(flat, |n| normalize(n[k]));
+                let uv = t.uv.map_or([0.0, 0.0], |u| u[k]);
+                vertex_attrs.push(VertexAttr {
+                    n,
+                    u: uv[0],
+                    v: [uv[1], 0.0],
+                    _p: [0.0; 2],
+                });
+            }
+        }
         GpuScene {
             nodes,
             emitters,
@@ -449,11 +515,18 @@ impl Scene {
                     emission: m.emission,
                     roughness: m.roughness,
                     specular: m.specular,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
+                    base_tex: m.base_tex.map_or(-1, |i| i as i32),
+                    mr_tex: m.mr_tex.map_or(-1, |i| i as i32),
+                    normal_tex: m.normal_tex.map_or(-1, |i| i as i32),
                 })
                 .collect(),
+            vertex_attrs,
+            base_layers: self.base_textures.len() as u32,
+            base_pixels: self.base_textures.concat(),
+            mr_layers: self.mr_textures.len() as u32,
+            mr_pixels: self.mr_textures.concat(),
+            normal_layers: self.normal_textures.len() as u32,
+            normal_pixels: self.normal_textures.concat(),
         }
     }
 

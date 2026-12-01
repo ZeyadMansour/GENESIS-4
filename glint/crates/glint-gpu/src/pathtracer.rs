@@ -90,6 +90,84 @@ pub fn plan_tiles(w: u32, h: u32, tile: u32) -> Vec<(u32, u32, u32, u32)> {
     v
 }
 
+/// Sampled 2-D array texture binding (compute stage).
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// Upload `layers` square RGBA8 layers of `TEXTURE_SIZE_PX` (concatenated in
+/// `pixels`) into a 2-D array texture and return a view. With no layers a 1×1
+/// placeholder is bound; the shader never samples it (its layer index is -1).
+fn texture_array(
+    ctx: &GpuContext,
+    label: &str,
+    format: wgpu::TextureFormat,
+    layers: u32,
+    pixels: &[u8],
+) -> wgpu::TextureView {
+    let size = if layers == 0 {
+        1
+    } else {
+        glint_core::settings::TEXTURE_SIZE_PX
+    };
+    let depth = layers.max(1);
+    let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: depth,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    if layers > 0 {
+        let layer_bytes = (size * size * 4) as usize;
+        for (i, px) in pixels.chunks_exact(layer_bytes).enumerate() {
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                px,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size * 4),
+                    rows_per_image: Some(size),
+                },
+                wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    })
+}
+
 fn bgl_entry(
     binding: u32,
     ty: wgpu::BufferBindingType,
@@ -139,6 +217,36 @@ impl PathTracer {
         let spheres = storage(device, "spheres", &gpu.spheres);
         let mats = storage(device, "materials", &gpu.materials);
         let emitters = storage(device, "emitters", &gpu.emitters);
+        let vattrs = storage(device, "vertex-attrs", &gpu.vertex_attrs);
+        let base_tex = texture_array(
+            ctx,
+            "base-textures",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            gpu.base_layers,
+            &gpu.base_pixels,
+        );
+        let mr_tex = texture_array(
+            ctx,
+            "mr-textures",
+            wgpu::TextureFormat::Rgba8Unorm,
+            gpu.mr_layers,
+            &gpu.mr_pixels,
+        );
+        let normal_tex = texture_array(
+            ctx,
+            "normal-textures",
+            wgpu::TextureFormat::Rgba8Unorm,
+            gpu.normal_layers,
+            &gpu.normal_pixels,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("material-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         let accum = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("accum"),
             size: accum_size,
@@ -203,6 +311,16 @@ impl PathTracer {
                     false,
                 ),
                 bgl_entry(7, ro, false),
+                bgl_entry(8, ro, false),
+                texture_entry(9),
+                texture_entry(10),
+                texture_entry(12),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -251,6 +369,26 @@ impl PathTracer {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: emitters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: vattrs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&base_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(&mr_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&normal_tex),
                 },
             ],
         });

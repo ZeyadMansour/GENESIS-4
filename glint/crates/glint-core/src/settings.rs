@@ -12,6 +12,9 @@ pub const DEFAULT_SEED: u32 = 0x6C69_6E74; // "lint"
 pub const IMAGE_WORKGROUP_SIZE: u32 = 8;
 /// Compute workgroup size for 1D kernels (guaranteed-safe on every adapter).
 pub const LINEAR_WORKGROUP_SIZE: u32 = 64;
+/// Every material texture is resampled to this square edge (pixels) so that all
+/// layers of a texture array share one size. Brief §5.4b.
+pub const TEXTURE_SIZE_PX: u32 = 1024;
 /// Default maximum scattering events per path. 32 bounces of any albedo
 /// below 1 leave a truncation bias far below Monte Carlo noise.
 pub const DEFAULT_MAX_BOUNCES: u32 = 32;
