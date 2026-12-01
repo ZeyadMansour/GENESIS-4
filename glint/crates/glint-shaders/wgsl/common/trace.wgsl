@@ -105,6 +105,7 @@ struct PathParams {
 
 const FLAG_USE_BVH: u32 = 1u;
 const FLAG_NEE: u32 = 2u;
+const FLAG_SOBOL: u32 = 4u;
 
 @group(0) @binding(0) var<uniform> params: PathParams;
 @group(0) @binding(1) var<uniform> camera: CameraUniforms;

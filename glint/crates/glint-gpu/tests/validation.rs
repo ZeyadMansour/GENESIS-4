@@ -242,8 +242,9 @@ fn golden() -> Option<Vec<f32>> {
     }
 }
 
-/// Error vs. reference must fall like N^-1/2 (slope -0.5 on log-log) until the
-/// reference's own noise floor; a different slope indicates bias or a broken sampler.
+/// Error vs. reference must fall at least like N^-1/2 (slope ≤ -0.42 on log-log)
+/// until the reference's own noise floor. Owen-scrambled Sobol converges faster than
+/// N^-1/2, so the slope is steeper than -0.5; a bias floor would flatten it towards 0.
 #[test]
 fn error_converges_with_inverse_sqrt_n_slope() {
     let Some(ctx) = ctx() else { return };
@@ -266,8 +267,8 @@ fn error_converges_with_inverse_sqrt_n_slope() {
     let slope = (errs[2].ln() - errs[0].ln()) / ((ns[2] as f64).ln() - (ns[0] as f64).ln());
     eprintln!("rmse at {ns:?} spp: {errs:.5?}; log-log slope {slope:.3}");
     assert!(
-        (-0.58..=-0.42).contains(&slope),
-        "slope {slope}, expected about -0.5"
+        (-1.0..=-0.42).contains(&slope),
+        "slope {slope}, expected at most -0.42"
     );
 }
 
@@ -588,4 +589,35 @@ fn mip_maps_suppress_checkerboard_aliasing() {
         s_flat > 0.25,
         "without mips the checker must alias: std {s_flat}"
     );
+}
+
+/// Owen-scrambled Sobol beats hash randomness at equal sample counts.
+#[test]
+fn sobol_has_lower_error_than_hash_sampling() {
+    let Some(ctx) = ctx() else { return };
+    let Some(reference) = golden() else { return };
+    let scene = Scene::cornell_box();
+    let sobol = render(
+        &ctx,
+        &scene,
+        (GOLDEN_W, GOLDEN_W, 41),
+        64,
+        Default::default(),
+    );
+    let hash = render(
+        &ctx,
+        &scene,
+        (GOLDEN_W, GOLDEN_W, 41),
+        64,
+        PathTracerOptions {
+            use_sobol: false,
+            ..Default::default()
+        },
+    );
+    let (es, eh) = (
+        metrics::rmse(&sobol, &reference),
+        metrics::rmse(&hash, &reference),
+    );
+    eprintln!("rmse at 64 spp: sobol {es:.5}, hash {eh:.5}");
+    assert!(es < 0.85 * eh, "sobol {es} should beat hash {eh}");
 }

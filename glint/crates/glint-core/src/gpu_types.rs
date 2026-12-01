@@ -118,6 +118,8 @@ impl PathParams {
     pub const FLAG_USE_BVH: u32 = 1;
     /// Next-event estimation with area lights, combined with BSDF sampling by MIS.
     pub const FLAG_NEE: u32 = 2;
+    /// Owen-scrambled Sobol sampling (otherwise per-dimension hash randomness).
+    pub const FLAG_SOBOL: u32 = 4;
 }
 
 /// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.

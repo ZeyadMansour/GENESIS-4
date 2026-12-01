@@ -31,6 +31,8 @@ pub struct PathTracerOptions {
     pub use_bvh: bool,
     /// Generate mip chains for material textures and sample them (trilinear).
     pub mipmaps: bool,
+    /// Owen-scrambled Sobol sample sequence (default); off gives hash randomness.
+    pub use_sobol: bool,
     /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
     /// Off gives the M1 BSDF-only estimator (for variance comparisons).
     pub use_nee: bool,
@@ -48,6 +50,7 @@ impl Default for PathTracerOptions {
             use_bvh: true,
             use_nee: true,
             mipmaps: true,
+            use_sobol: true,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
         }
@@ -260,6 +263,14 @@ impl PathTracer {
             opts.mipmaps,
         );
         // Multiple-scattering compensation tables (glint-core/src/ms.rs).
+        // Sobol direction numbers (glint_core::sobol), 256 dimensions × 32 bits.
+        let sobol_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sobol-dirs"),
+            contents: bytemuck::cast_slice(&glint_core::sobol::to_vec4(
+                &glint_core::sobol::direction_numbers(),
+            )),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let ms_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("ms-table"),
             contents: bytemuck::cast_slice(&glint_core::ms::table().to_vec4()),
@@ -321,6 +332,10 @@ impl PathTracer {
                 PathParams::FLAG_NEE
             } else {
                 0
+            }) | (if opts.use_sobol {
+                PathParams::FLAG_SOBOL
+            } else {
+                0
             }),
             emitter_count: gpu.emitters.len() as u32,
             light_area: gpu.light_area,
@@ -352,6 +367,7 @@ impl PathTracer {
                 texture_entry(12),
                 texture_entry(14),
                 bgl_entry(13, wgpu::BufferBindingType::Uniform, false),
+                bgl_entry(15, wgpu::BufferBindingType::Uniform, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 11,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -434,6 +450,10 @@ impl PathTracer {
                 wgpu::BindGroupEntry {
                     binding: 13,
                     resource: ms_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: sobol_buf.as_entire_binding(),
                 },
             ],
         });

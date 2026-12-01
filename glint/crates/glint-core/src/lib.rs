@@ -11,6 +11,7 @@
 
 pub mod bsdf;
 pub mod bvh;
+pub mod envmap;
 pub mod gpu_types;
 pub mod hash;
 pub mod intersect;
@@ -19,6 +20,7 @@ pub mod metrics;
 pub mod ms;
 pub mod scene;
 pub mod settings;
+pub mod sobol;
 pub mod texture;
 
 pub use gpu_types::{

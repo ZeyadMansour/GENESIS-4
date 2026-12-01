@@ -81,7 +81,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let pixel = py * params.width + px;
-    var rng = rng_init(pixel, params.frame_index, params.seed);
+    var rng = rng_init(pixel, params.frame_index, params.seed, (params.flags & FLAG_SOBOL) != 0u);
 
     // Camera ray through a jittered point in the pixel (box reconstruction filter).
     let jx = rng_next(&rng);
