@@ -74,6 +74,24 @@ python3 tests/scripts/render_mitsuba.py tests/scenes/cornell_128.json \
 Images are stored as little-endian PFM (`glint compare a.pfm b.pfm` prints the
 metrics). pbrt-v4 is not yet used as a second reference.
 
+## M2 additions
+
+| Test | What it proves | Result |
+|---|---|---|
+| `ggx_albedo_matches_mitsuba` (CPU, glint-core) | GGX + VNDF directional albedo | 0.302–0.307 vs Mitsuba 0.3115 (alpha 1); within 0.02 at alpha 0.5 (ref 0.6960) |
+| `rough_conductor_sphere_matches_mitsuba_directional_albedo` (GPU) | the GPU BSDF against Mitsuba | 0.3101 vs 0.3115 |
+| `energy_never_exceeds_one` | energy conservation | E ≤ 1.01 across metal/rough/specular cases |
+| `reciprocity`, `pdf_integral_equals_valid_sample_fraction`, `sampled_pdf_matches_pdf_function` | the sampling density is exact and consistent | within 2% / 1e-4 |
+| `lambert_is_exact_at_grazing_angles` | regression for the Fresnel leak | exact Lambert at z = 0.02 … 0.5 |
+| `error_converges_with_inverse_sqrt_n_slope` (with NEE) | convergence | slope −0.503 |
+| `cornell_box_matches_mitsuba_reference` (with NEE) | agreement with Mitsuba | block ratio 1.18; mean 0.4432 vs 0.4433 |
+
+NEE vs BSDF-only error against the golden image: see `docs/reports/M2.md`.
+
+**Known gap:** a negative control that breaks the NEE MIS weight shifts the
+Cornell mean by only 0.2%, which the current gates do not catch. A sensitive
+test needs a poor-BSDF-sampling scene; it is not written yet.
+
 ## Not yet covered
 
 FLIP, pbrt-v4 references, a CPU-vs-GPU kernel oracle for intersection (the

@@ -1,5 +1,22 @@
 # Changelog
 
+## M2 — Production foundation, first slice (partial, 2026-12-01)
+
+* Next-event estimation to area emitters, MIS with the power heuristic against
+  BSDF sampling (about 2.8× lower RMSE and 36× lower relMSE at equal spp).
+* Principled BSDF: Lambert and GGX with visible-normal sampling, Schlick Fresnel,
+  reciprocal diffuse coupling. CPU reference (`glint-core::bsdf`) and WGSL twin.
+  Cross-checked against Mitsuba 3 `roughconductor`.
+* ACES tone mapping (CLI `--tonemap aces`).
+* glTF 2.0 import (triangles, node transforms, metallic-roughness and emissive
+  factors); `glint render --gltf`; Damaged Helmet renders.
+* Material layout extended (48-byte `GpuMaterial`, 80-byte `PathParams`, new
+  `GpuEmitter`), all layout-tested.
+* Fixed during M2: Fresnel leaking into Lambert at grazing angles; texture-masked
+  emission lighting a whole surface.
+* Not yet: wavefront, TLAS/instancing, textures, HDRI, Sobol, Sponza. See
+  `docs/reports/M2.md`.
+
 ## M1 — Minimal path tracer (2026-12-01)
 
 * Scene model (triangles, spheres, diffuse + emissive materials, pinhole

@@ -61,6 +61,18 @@ triangles, spheres, materials) and runs `kernels/pathtrace.wgsl`, a megakernel
 * **Ray epsilon:** origins move 1e-4 along the facing normal, `t_min` is 1e-5
   (scene units are metres-scale). Revisit when scenes span orders of magnitude.
 
+## M2 light transport
+
+* **NEE + MIS.** At each vertex one emitter triangle is chosen uniformly by area
+  (binary search on the cumulative-area table), a point is sampled on it, and a
+  shadow ray is traced `1 - 1e-3` of the way to it. Each BSDF-sampled ray that
+  hits an emitter adds its emission with the power-heuristic weight of the
+  opposite strategy. Camera-visible emitters and spheres get weight 1.
+* **BSDF.** `Bsdf::sample` returns `f`, `pdf` and `wi` with `pdf` the exact density
+  of the sample (lobe mixture, VNDF). Samples below the horizon are discarded.
+* **Shading frame.** Duff et al. (JCGT 2017) tangent with `b = n × t`; the
+  shading normal faces the incoming ray (two-sided surfaces).
+
 ## Crates
 
 | Crate | Responsibility |

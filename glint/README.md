@@ -4,7 +4,9 @@ A browser-native, physically based, progressive **path tracer** built on
 **WebGPU**. Rust core (compiled natively and to WASM), WGSL shaders and a thin
 TypeScript API.
 
-> Status: **M1 — Minimal path tracer** complete. A progressive, BVH-accelerated
+> Status: **M2 — first slice** (NEE + MIS, GGX BSDF, glTF import, ACES). M2 is not
+> complete: see [`docs/reports/M2.md`](docs/reports/M2.md) for what remains.
+> Previously: **M1 — Minimal path tracer** complete. A progressive, BVH-accelerated
 > diffuse path tracer renders the Cornell box on native and in the browser and
 > agrees with Mitsuba 3 (see [`docs/validation.md`](docs/validation.md)).
 > Reports: [`M0`](docs/reports/M0.md), [`M1`](docs/reports/M1.md). Next: M2.
@@ -36,6 +38,7 @@ cargo run -p glint-cli -- selftest    # GPU vs CPU hash kernel, bit-exact
 cargo run -p glint-cli -- hello --out hello.png --samples 64
 cargo run --release -p glint-cli -- render --scene cornell --spp 256 --out cornell.png
 cargo run --release -p glint-cli -- compare a.pfm b.pfm   # RMSE, relMSE, PSNR, SSIM
+tests/scripts/fetch_assets.sh && cargo run --release -p glint-cli -- render --gltf tests/assets/DamagedHelmet.glb --light 4 --tonemap aces --out helmet.png
 GLINT_REQUIRE_GPU=1 cargo test --workspace
 ```
 

@@ -18,12 +18,14 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | arrayvec | 0.7.9 | MIT OR Apache-2.0 |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT |
+| base64 | 0.13.1 | MIT/Apache-2.0 |
 | bit-set | 0.10.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.9.1 | Apache-2.0 OR MIT |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
+| byteorder | 1.5.0 | Unlicense OR MIT |
 | byteorder-lite | 0.1.0 | Unlicense OR MIT |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
@@ -44,16 +46,22 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
 | glam | 0.34.3 | MIT OR Apache-2.0 |
+| gltf | 1.4.1 | MIT OR Apache-2.0 |
+| gltf-derive | 1.4.1 | MIT OR Apache-2.0 |
+| gltf-json | 1.4.1 | MIT OR Apache-2.0 |
 | gpu-allocator | 0.28.0 | MIT OR Apache-2.0 |
 | half | 2.7.1 | MIT OR Apache-2.0 |
 | hashbrown | 0.16.1 | MIT OR Apache-2.0 |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
 | image | 0.25.10 | MIT OR Apache-2.0 |
 | indexmap | 2.14.2 | Apache-2.0 OR MIT |
+| inflections | 1.1.1 | MIT |
 | is_terminal_polyfill | 1.70.2 | MIT OR Apache-2.0 |
+| itoa | 1.0.19 | MIT OR Apache-2.0 |
 | jiff | 1.0.3 | Unlicense OR MIT |
 | jiff-core | 1.0.2 | Unlicense OR MIT |
 | js-sys | 0.3.107 | MIT OR Apache-2.0 |
+| lazy_static | 1.5.1 | MIT OR Apache-2.0 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
 | libloading | 0.8.9 | ISC |
 | libm | 0.2.16 | MIT |
@@ -90,6 +98,7 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | serde | 1.0.229 | MIT OR Apache-2.0 |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 |
+| serde_json | 1.0.154 | MIT OR Apache-2.0 |
 | simd-adler32 | 0.3.10 | MIT |
 | slab | 0.4.12 | MIT |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 |
@@ -102,6 +111,7 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |
+| urlencoding | 2.1.3 | MIT |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-futures | 0.4.80 | MIT OR Apache-2.0 |
@@ -118,6 +128,9 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zlib-rs | 0.6.9 | Zlib |
+| zmij | 1.0.23 | MIT |
+| zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib |
+| zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib |
 
 ## JavaScript tooling (dev only, not shipped)
 
