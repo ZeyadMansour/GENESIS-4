@@ -6,6 +6,7 @@
 
 pub mod gltf;
 pub mod hdr;
+pub mod mitsuba;
 
 /// I/O failure.
 #[derive(Debug, thiserror::Error)]

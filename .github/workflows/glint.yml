@@ -56,6 +56,15 @@ jobs:
           cargo run --release --locked -p glint-cli -- render --scene cornell --width 128 --height 128 --spp 256 --out out/cornell.png --pfm out/cornell.pfm
           cargo run --release --locked -p glint-cli -- compare out/cornell.pfm tests/golden/cornell_128_mitsuba_32768spp.pfm
           cargo run --release --locked -p glint-cli -- render --gltf tests/assets/DamagedHelmet.glb --width 240 --height 240 --spp 32 --light 4 --tonemap aces --out out/helmet.png
+      - name: Perceptual regression gate (NVIDIA FLIP against the Mitsuba golden image)
+        working-directory: glint
+        run: |
+          python3 -m pip install --break-system-packages flip-evaluator numpy pillow
+          python3 tests/scripts/flip_compare.py out/cornell.pfm tests/golden/cornell_128_mitsuba_32768spp.pfm --max-mean 0.06
+      - name: Sponza (textured, 262k triangles, wavefront-free megakernel)
+        working-directory: glint
+        run: |
+          cargo run --release --locked -p glint-cli -- render --gltf tests/assets/Sponza/Sponza.gltf --width 160 --height 107 --spp 8 --sky --light 0 --tonemap agx --out out/sponza.png
       - uses: actions/upload-artifact@v4
         with:
           name: native-renders

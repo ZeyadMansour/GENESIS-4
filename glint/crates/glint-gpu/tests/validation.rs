@@ -886,3 +886,126 @@ fn wavefront_matches_megakernel() {
     assert!(errs_wf.is_empty() && errs_mk.is_empty(), "GPU errors");
     assert!(worst < 1e-4, "wavefront differs from megakernel by {worst}");
 }
+
+/// Light through an aperture: a Lambertian floor (albedo 0.5) under an opaque ceiling
+/// at height 3 with a 1×1 hole, under a uniform environment of 1. Only paths that
+/// escape through the hole contribute, so the centre radiance is the view-factor
+/// integral of the aperture (computed by quadrature) times albedo. Diagnostic for
+/// BSDF-sampled escapes through openings (the case that dominates interior scenes).
+#[test]
+fn light_through_aperture_matches_form_factor() {
+    let Some(ctx) = ctx() else { return };
+    let (albedo, h, half) = (0.5f32, 3.0f64, 0.5f64);
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.2, 0.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 0.0, -1.0],
+        vfov_deg: 1.0,
+    });
+    let floor = scene.add_material([albedo; 3], [0.0; 3]);
+    let ceiling = scene.add_material([0.0; 3], [0.0; 3]);
+    let (f, big) = (h as f32, 20.0f32);
+    // Floor at y = 0.
+    scene.add_quad(
+        [-big, 0.0, -big],
+        [-big, 0.0, big],
+        [big, 0.0, big],
+        [big, 0.0, -big],
+        floor,
+    );
+    // Ceiling at y = h with a 1×1 hole (four strips around it).
+    let hv = half as f32;
+    let c = |x: f32, z: f32| [x, f, z];
+    scene.add_quad_facing(
+        [c(-big, -big), c(big, -big), c(big, -hv), c(-big, -hv)],
+        [0.0, 0.0, 0.0],
+        ceiling,
+    );
+    scene.add_quad_facing(
+        [c(-big, hv), c(big, hv), c(big, big), c(-big, big)],
+        [0.0, 0.0, 0.0],
+        ceiling,
+    );
+    scene.add_quad_facing(
+        [c(-big, -hv), c(-hv, -hv), c(-hv, hv), c(-big, hv)],
+        [0.0, 0.0, 0.0],
+        ceiling,
+    );
+    scene.add_quad_facing(
+        [c(hv, -hv), c(big, -hv), c(big, hv), c(hv, hv)],
+        [0.0, 0.0, 0.0],
+        ceiling,
+    );
+    // Four black walls close the room so the hole is the only opening.
+    let mid = [0.0, f * 0.5, 0.0];
+    scene.add_quad_facing(
+        [
+            [-big, 0.0, -big],
+            [-big, 0.0, big],
+            [-big, f, big],
+            [-big, f, -big],
+        ],
+        mid,
+        ceiling,
+    );
+    scene.add_quad_facing(
+        [
+            [big, 0.0, -big],
+            [big, 0.0, big],
+            [big, f, big],
+            [big, f, -big],
+        ],
+        mid,
+        ceiling,
+    );
+    scene.add_quad_facing(
+        [
+            [-big, 0.0, -big],
+            [big, 0.0, -big],
+            [big, f, -big],
+            [-big, f, -big],
+        ],
+        mid,
+        ceiling,
+    );
+    scene.add_quad_facing(
+        [
+            [-big, 0.0, big],
+            [big, 0.0, big],
+            [big, f, big],
+            [-big, f, big],
+        ],
+        mid,
+        ceiling,
+    );
+    scene.environment = [1.0; 3];
+    // Quadrature of E = ∫_hole cosθ_s cosθ_l / r² dA with cosθ_s = cosθ_l = h / r.
+    let n = 1000;
+    let mut e = 0.0f64;
+    for i in 0..n {
+        for j in 0..n {
+            let x = -half + 2.0 * half * (i as f64 + 0.5) / n as f64;
+            let z = -half + 2.0 * half * (j as f64 + 0.5) / n as f64;
+            let r2 = x * x + z * z + h * h;
+            e += h * h / (r2 * r2);
+        }
+    }
+    e *= (2.0 * half / n as f64).powi(2);
+    let expected = albedo as f64 / std::f64::consts::PI * e;
+    let img = render(
+        &ctx,
+        &scene,
+        (8, 8, 9),
+        2048,
+        PathTracerOptions {
+            max_bounces: 1,
+            ..Default::default()
+        },
+    );
+    let mean = metrics::mean_rgb(&img)[0];
+    eprintln!("aperture: rendered {mean:.6}, form factor {expected:.6}");
+    assert!(
+        (mean - expected).abs() < 0.05 * expected,
+        "rendered {mean}, expected {expected}"
+    );
+}

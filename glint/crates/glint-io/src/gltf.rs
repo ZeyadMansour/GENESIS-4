@@ -306,16 +306,20 @@ impl GltfScene {
             up: [0.0, 1.0, 0.0],
             vfov_deg: 26.0,
         };
-        let light_y = hi[1] + 0.6 * r;
-        let h = 1.2 * r;
-        let light_mat = self.scene.add_material([0.0; 3], [light_radiance; 3]);
-        let q = [
-            [c[0] - h, light_y, c[2] - h],
-            [c[0] + h, light_y, c[2] - h],
-            [c[0] + h, light_y, c[2] + h],
-            [c[0] - h, light_y, c[2] + h],
-        ];
-        self.scene.add_quad_facing(q, c, light_mat);
+        // The overhead panel is opaque: it only exists when it emits, otherwise it
+        // would occlude the environment for every upward ray.
+        if light_radiance > 0.0 {
+            let light_y = hi[1] + 0.6 * r;
+            let h = 1.2 * r;
+            let light_mat = self.scene.add_material([0.0; 3], [light_radiance; 3]);
+            let q = [
+                [c[0] - h, light_y, c[2] - h],
+                [c[0] + h, light_y, c[2] - h],
+                [c[0] + h, light_y, c[2] + h],
+                [c[0] - h, light_y, c[2] + h],
+            ];
+            self.scene.add_quad_facing(q, c, light_mat);
+        }
         self.scene.environment = [env; 3];
     }
 }

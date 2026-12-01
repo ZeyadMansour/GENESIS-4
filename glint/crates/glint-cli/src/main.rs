@@ -63,6 +63,24 @@ impl Args {
     }
 }
 
+/// Applies `--cam ex,ey,ez:tx,ty,tz` (vertical fov kept) to a framed camera.
+fn apply_cam_override(args: &Args, camera: &mut glint_core::Camera) -> Result<(), String> {
+    let Some(spec) = args.opt("--cam") else {
+        return Ok(());
+    };
+    let nums: Vec<f32> = spec
+        .split([',', ':'])
+        .map(|v| v.trim().parse::<f32>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| format!("--cam expects ex,ey,ez:tx,ty,tz, got '{spec}'"))?;
+    if nums.len() != 6 {
+        return Err(format!("--cam expects six numbers, got {}", nums.len()));
+    }
+    camera.origin = [nums[0], nums[1], nums[2]];
+    camera.target = [nums[3], nums[4], nums[5]];
+    Ok(())
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -168,19 +186,15 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     (name, scene)
                 }
             };
-            if let Some(spec) = args.opt("--cam") {
-                // "ex,ey,ez:tx,ty,tz" overrides the framed camera (vertical fov kept).
-                let nums: Vec<f32> = spec
-                    .split([',', ':'])
-                    .map(|v| v.trim().parse::<f32>())
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| format!("--cam expects ex,ey,ez:tx,ty,tz, got '{spec}'"))?;
-                if nums.len() != 6 {
-                    return Err(format!("--cam expects six numbers, got {}", nums.len()));
+            if args.has("--diffuse-only") {
+                // Lambert materials only: lets Glint and Mitsuba (whose BSDFs differ) be compared.
+                for m in scene.materials.iter_mut() {
+                    m.metallic = 0.0;
+                    m.roughness = 1.0;
+                    m.specular = 0.0;
                 }
-                scene.camera.origin = [nums[0], nums[1], nums[2]];
-                scene.camera.target = [nums[3], nums[4], nums[5]];
             }
+            apply_cam_override(args, &mut scene.camera)?;
             if let Some(path) = args.opt("--hdri") {
                 scene.envmap = Some(glint_io::hdr::read_hdr(path).map_err(|e| e.to_string())?);
             } else if args.has("--sky") {
@@ -269,6 +283,28 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 metrics::ssim(&ia, &ib, wa as usize, ha as usize, 1.0)
             );
             println!("mean rgb test {m_t:.4?}  ref {m_r:.4?}");
+            Ok(true)
+        }
+        "export-mitsuba" => {
+            // Glint scene -> Mitsuba-readable directory (see glint_io::mitsuba).
+            let path = args
+                .opt("--gltf")
+                .ok_or("export-mitsuba needs --gltf FILE")?;
+            let dir = args.opt("--dir").ok_or("export-mitsuba needs --dir DIR")?;
+            let mut g = glint_io::gltf::load(path).map_err(|e| e.to_string())?;
+            g.frame(args.get("--light", 4.0)?, args.get("--env", 0.05)?);
+            // Same camera as the Glint render, so the two references see one view.
+            apply_cam_override(args, &mut g.scene.camera)?;
+            if args.has("--diffuse-only") {
+                for m in g.scene.materials.iter_mut() {
+                    m.metallic = 0.0;
+                    m.roughness = 1.0;
+                    m.specular = 0.0;
+                }
+            }
+            let (w, h) = (args.get("--width", 256u32)?, args.get("--height", 256u32)?);
+            glint_io::mitsuba::export(&g.scene, dir, w, h).map_err(|e| e.to_string())?;
+            println!("exported {} triangles to {dir}", g.scene.triangles.len());
             Ok(true)
         }
         "scene-dump" => {

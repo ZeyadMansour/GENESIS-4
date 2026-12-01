@@ -146,3 +146,31 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Regression: with no light, `frame()` must not add an opaque overhead panel,
+/// which would occlude the environment for every upward ray (this hid the sky
+/// in Sponza renders). Asset-gated.
+#[test]
+fn zero_light_framing_adds_no_occluding_panel() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/assets/Sponza/Sponza.gltf");
+    if !p.exists() {
+        assert!(
+            std::env::var("GLINT_REQUIRE_ASSETS").as_deref() != Ok("1"),
+            "GLINT_REQUIRE_ASSETS=1 but Sponza is missing"
+        );
+        eprintln!("skipping: run tests/scripts/fetch_assets.sh");
+        return;
+    }
+    let mut g = glint_io::gltf::load(&p).unwrap();
+    let before = g.scene.triangles.len();
+    g.frame(0.0, 0.5);
+    assert_eq!(
+        g.scene.triangles.len(),
+        before,
+        "zero-light frame added geometry"
+    );
+    assert_eq!(g.scene.environment, [0.5; 3]);
+    // With light, exactly one panel (two triangles) is added.
+    g.frame(4.0, 0.5);
+    assert_eq!(g.scene.triangles.len(), before + 2);
+}
