@@ -1041,3 +1041,89 @@ fn glass_sphere_white_furnace() {
         assert!((m - 1.0).abs() < 0.01, "channel {c}: {m} (all {mean:?})");
     }
 }
+
+/// Scene for the spectral tests: a glass sphere in front of a white emitter that covers
+/// the left half of the background (its edge sits behind the sphere's centre).
+fn spectral_edge_scene(cauchy_b: f32, emitter: bool) -> Scene {
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 5.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let glass = scene.add_dispersive_glass(1.5, cauchy_b);
+    scene.add_sphere([0.0; 3], 1.0, glass);
+    if emitter {
+        let white = scene.add_material([0.0; 3], [1.0; 3]);
+        scene.add_quad_facing(
+            [
+                [-10.0, -10.0, -3.0],
+                [0.0, -10.0, -3.0],
+                [0.0, 10.0, -3.0],
+                [-10.0, 10.0, -3.0],
+            ],
+            [0.0, 0.0, 5.0],
+            white,
+        );
+    }
+    scene
+}
+
+/// Spectral furnace: dispersive glass under a uniform environment of 1 must still
+/// average to 1 (the hero-wavelength estimator is unbiased, and white balance maps 1 to 1).
+#[test]
+fn spectral_dispersive_furnace() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = spectral_edge_scene(0.0148, false);
+    scene.environment = [1.0; 3];
+    let img = render(
+        &ctx,
+        &scene,
+        (32, 32, 5),
+        1024,
+        PathTracerOptions {
+            max_bounces: 64,
+            spectral: true,
+            ..Default::default()
+        },
+    );
+    let mean = metrics::mean_rgb(&img);
+    eprintln!("spectral dispersive furnace: mean {mean:?}");
+    for (c, m) in mean.iter().enumerate() {
+        assert!((m - 1.0).abs() < 0.03, "channel {c}: {m} (all {mean:?})");
+    }
+}
+
+/// Dispersion produces colour fringes at a sharp edge seen through glass; without
+/// dispersion the same scene is grey. Measures mean |R − B| over the image.
+#[test]
+fn dispersion_makes_colour_fringes() {
+    let Some(ctx) = ctx() else { return };
+    let chroma = |cauchy_b: f32| {
+        let scene = spectral_edge_scene(cauchy_b, true);
+        let img = render(
+            &ctx,
+            &scene,
+            (64, 64, 9),
+            1024,
+            PathTracerOptions {
+                max_bounces: 16,
+                spectral: true,
+                ..Default::default()
+            },
+        );
+        let n = (img.len() / 3) as f64;
+        let mut acc = 0.0f64;
+        for p in img.chunks_exact(3) {
+            acc += (p[0] - p[2]).abs() as f64;
+        }
+        acc / n
+    };
+    let grey = chroma(0.0);
+    let dispersive = chroma(0.0148);
+    eprintln!("chroma: no dispersion {grey:.5}, dispersive {dispersive:.5}");
+    assert!(
+        dispersive > 2.0 * grey + 0.002,
+        "dispersive {dispersive} vs grey {grey}"
+    );
+}

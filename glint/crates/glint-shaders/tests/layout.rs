@@ -112,7 +112,7 @@ fn shared_structs() -> Vec<Shared> {
                 offset_of!(GpuMaterial, emissive_tex),
                 offset_of!(GpuMaterial, ior),
                 offset_of!(GpuMaterial, transmission),
-                offset_of!(GpuMaterial, _p2),
+                offset_of!(GpuMaterial, cauchy_b),
             ],
         },
         Shared {

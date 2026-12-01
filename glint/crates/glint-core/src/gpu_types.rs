@@ -122,6 +122,8 @@ impl PathParams {
     pub const FLAG_SOBOL: u32 = 4;
     /// An environment map is bound (replaces the constant environment).
     pub const FLAG_ENVMAP: u32 = 8;
+    /// Spectral transport: hero wavelengths, dispersion, XYZ output (megakernel, grey scenes).
+    pub const FLAG_SPECTRAL: u32 = 16;
 }
 
 /// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.
@@ -204,7 +206,8 @@ pub struct GpuMaterial {
     /// 1 = smooth glass (transmission), 0 = opaque.
     pub transmission: f32,
     /// Padding.
-    pub _p2: u32,
+    /// Cauchy B coefficient in µm² (0 = no dispersion).
+    pub cauchy_b: f32,
 }
 
 /// Per-vertex attributes of a triangle corner, 3 per triangle in triangle order.

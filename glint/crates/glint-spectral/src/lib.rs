@@ -70,6 +70,24 @@ pub fn cauchy_ior(a: f32, b_um2: f32, lambda_nm: f32) -> f32 {
     a + b_um2 / (l_um * l_um)
 }
 
+/// ∫ȳ dλ over the visible range, for the fit above. Dividing the spectral XYZ
+/// estimate by this makes a unit constant spectrum have Y = 1.
+pub const CMF_NORM_Y: f32 = 106.922;
+
+/// Per-channel gains that map the equal-energy spectrum (E) to sRGB white, so that
+/// a constant spectrum renders neutral. Derived from E's XYZ with the D65 matrix.
+pub const WHITE_BALANCE: [f32; 3] = [0.833_147, 1.052_965, 1.100_963];
+
+/// Spectral XYZ estimate (normalised by `CMF_NORM_Y`) to white-balanced linear sRGB.
+pub fn spectral_xyz_to_rgb(xyz: [f32; 3]) -> [f32; 3] {
+    let rgb = xyz_to_linear_srgb(xyz);
+    [
+        rgb[0] * WHITE_BALANCE[0],
+        rgb[1] * WHITE_BALANCE[1],
+        rgb[2] * WHITE_BALANCE[2],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,5 +164,16 @@ mod tests {
         assert!((n - 1.5168).abs() < 0.001, "n = {n}");
         // Blue refracts more strongly than red (normal dispersion).
         assert!(cauchy_ior(1.5046, 0.00420, 430.0) > cauchy_ior(1.5046, 0.00420, 680.0));
+    }
+
+    #[test]
+    fn normalisation_constants_match_the_fit() {
+        let [_, y, _] = integrate(cie_xyz);
+        assert!(((y as f32) - CMF_NORM_Y).abs() / CMF_NORM_Y < 1e-3, "{y}");
+        let [x, _, z] = integrate(cie_xyz);
+        let white = spectral_xyz_to_rgb([(x / y) as f32, 1.0, (z / y) as f32]);
+        for c in white {
+            assert!((c - 1.0).abs() < 1e-3, "{white:?}");
+        }
     }
 }

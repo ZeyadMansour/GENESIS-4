@@ -28,8 +28,10 @@ pub struct Material {
     pub specular: f32,
     /// Smooth dielectric transmission (glass) when > 0.5; the path is specular there.
     pub transmission: f32,
-    /// Index of refraction used for transmission.
+    /// Index of refraction used for transmission (the Cauchy A coefficient when dispersive).
     pub ior: f32,
+    /// Cauchy B coefficient in µm² (n = A + B / λ²); 0 means no dispersion.
+    pub cauchy_b: f32,
     /// Index into [`Scene::base_textures`], if any.
     pub base_tex: Option<u32>,
     /// Index into [`Scene::mr_textures`], if any.
@@ -51,6 +53,7 @@ impl Material {
             specular: 0.0,
             transmission: 0.0,
             ior: 1.5,
+            cauchy_b: 0.0,
             base_tex: None,
             mr_tex: None,
             normal_tex: None,
@@ -283,9 +286,16 @@ impl Scene {
 
     /// Add smooth glass with index of refraction `ior` (no absorption), returning its index.
     pub fn add_glass(&mut self, ior: f32) -> u32 {
+        self.add_dispersive_glass(ior, 0.0)
+    }
+
+    /// Add smooth glass with Cauchy dispersion n(λ) = `ior` + `cauchy_b` / λ² (λ in µm).
+    /// Dispersion takes effect in spectral mode (`PathTracerOptions::spectral`).
+    pub fn add_dispersive_glass(&mut self, ior: f32, cauchy_b: f32) -> u32 {
         let mut m = Material::diffuse([1.0; 3], [0.0; 3]);
         m.transmission = 1.0;
         m.ior = ior;
+        m.cauchy_b = cauchy_b;
         self.materials.push(m);
         (self.materials.len() - 1) as u32
     }
@@ -306,6 +316,7 @@ impl Scene {
             specular,
             transmission: 0.0,
             ior: 1.5,
+            cauchy_b: 0.0,
             base_tex: None,
             mr_tex: None,
             normal_tex: None,
@@ -733,7 +744,7 @@ impl Scene {
                     emissive_tex: m.emissive_tex.map_or(-1, |i| i as i32),
                     ior: m.ior,
                     transmission: m.transmission,
-                    _p2: 0,
+                    cauchy_b: m.cauchy_b,
                 })
                 .collect(),
             vertex_attrs,

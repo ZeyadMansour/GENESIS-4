@@ -64,7 +64,7 @@ struct GpuMaterial {
     emissive_tex: i32,
     ior: f32,
     transmission: f32,
-    _p2: u32,
+    cauchy_b: f32,
 }
 
 // Per-corner vertex attributes (3 per triangle); CPU twin glint_core::gpu_types::VertexAttr (32 bytes).
@@ -101,6 +101,7 @@ const FLAG_USE_BVH: u32 = 1u;
 const FLAG_NEE: u32 = 2u;
 const FLAG_SOBOL: u32 = 4u;
 const FLAG_ENVMAP: u32 = 8u;
+const FLAG_SPECTRAL: u32 = 16u;
 
 @group(0) @binding(0) var<uniform> params: PathParams;
 @group(0) @binding(1) var<uniform> camera: CameraUniforms;

@@ -39,6 +39,9 @@ pub struct PathTracerOptions {
     pub present_aces: bool,
     /// Owen-scrambled Sobol sample sequence (default); off gives hash randomness.
     pub use_sobol: bool,
+    /// Spectral transport with hero wavelengths and dispersion (megakernel only). Scenes
+    /// must be grey: uncoloured albedo and emission, no textures, no environment map.
+    pub spectral: bool,
     /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
     /// Off gives the M1 BSDF-only estimator (for variance comparisons).
     pub use_nee: bool,
@@ -58,6 +61,7 @@ impl Default for PathTracerOptions {
             mipmaps: true,
             wavefront: false,
             use_sobol: true,
+            spectral: false,
             present_aces: false,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
@@ -248,6 +252,27 @@ impl PathTracer {
         opts: PathTracerOptions,
     ) -> Result<Self, GpuError> {
         ctx.check_alive()?;
+        if opts.spectral {
+            // Spectral transport treats every channel as one spectrum, so colour must be grey.
+            let grey = |c: [f32; 3]| c[0] == c[1] && c[1] == c[2];
+            let textured = scene
+                .materials
+                .iter()
+                .any(|m| m.base_tex.is_some() || m.emissive_tex.is_some() || m.mr_tex.is_some());
+            if !scene
+                .materials
+                .iter()
+                .all(|m| grey(m.albedo) && grey(m.emission))
+                || !grey(scene.environment)
+                || scene.envmap.is_some()
+                || textured
+            {
+                return Err(GpuError::Validation(
+                    "spectral mode needs grey albedo and emission, a constant environment and no textures"
+                        .into(),
+                ));
+            }
+        }
         let device = &ctx.device;
         let limits = &ctx.caps.limits;
         let accum_size = settings.pixel_count() as u64 * ACCUM_TEXEL_BYTES;
@@ -384,6 +409,10 @@ impl PathTracer {
                 0
             }) | (if opts.use_sobol {
                 PathParams::FLAG_SOBOL
+            } else {
+                0
+            }) | (if opts.spectral {
+                PathParams::FLAG_SPECTRAL
             } else {
                 0
             }) | (if gpu.env_floats.is_empty() {
@@ -523,6 +552,7 @@ impl PathTracer {
         let has_glass = scene.materials.iter().any(|m| m.transmission > 0.5);
         let wavefront = if opts.wavefront
             && !has_glass
+            && !opts.spectral
             && ctx.caps.limits.max_storage_buffers_per_shader_stage
                 >= crate::wavefront::REQUIRED_STORAGE_BUFFERS
         {

@@ -303,6 +303,7 @@ fn build(
                         specular: 0.5,
                         transmission: 0.0,
                         ior: 1.5,
+                        cauchy_b: 0.0,
                         base_tex,
                         mr_tex,
                         normal_tex,

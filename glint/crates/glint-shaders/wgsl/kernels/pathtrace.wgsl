@@ -31,6 +31,7 @@
 #include "common/rng.wgsl"
 #include "common/trace.wgsl"
 #include "common/bsdf.wgsl"
+#include "common/spectral.wgsl"
 
 struct GpuEmitter {
     tri: u32,
@@ -48,6 +49,25 @@ const RAY_EPS: f32 = 1e-4;
 const RR_MIN_PROB: f32 = 0.05;
 // Shadow rays stop this fraction short of the sampled light point.
 const SHADOW_EPS: f32 = 1e-3;
+
+// Spectral state for the current sample (FLAG_SPECTRAL). Before the first dispersive
+// interaction every hero wavelength follows the same path, so radiance is kept in
+// SPEC_PRE (wavelength-independent). After it, only the hero wavelength survives
+// (SPEC_WL = (1, 0, 0, 0)) and radiance goes to SPEC_POST[i] per wavelength.
+var<private> SPEC_LAMBDA: vec4<f32>;
+var<private> SPEC_WL: vec4<f32>;
+var<private> SPEC_PRE: f32;
+var<private> SPEC_POST: vec4<f32>;
+var<private> SPEC_DISP: bool;
+
+// Route one grey radiance contribution to the spectral accumulators.
+fn spec_add(c: f32) {
+    if (SPEC_DISP) {
+        SPEC_POST += vec4<f32>(c) * SPEC_WL;
+    } else {
+        SPEC_PRE += c;
+    }
+}
 
 // Power heuristic (Veach & Guibas 1995) for strategy densities p (ours) and q (other).
 fn mis_power(p: f32, q: f32) -> f32 {
@@ -96,6 +116,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let pixel = py * params.width + px;
     var rng = rng_init(pixel, params.frame_index, params.seed, (params.flags & FLAG_SOBOL) != 0u);
+    let spectral = (params.flags & FLAG_SPECTRAL) != 0u;
+    SPEC_PRE = 0.0;
+    SPEC_POST = vec4<f32>(0.0);
+    SPEC_WL = vec4<f32>(1.0);
+    SPEC_DISP = false;
+    SPEC_LAMBDA = vec4<f32>(550.0);
+    if (spectral) {
+        SPEC_LAMBDA = hero_wavelengths(rng_next(&rng));
+    }
 
     // Camera ray through a jittered point in the pixel (box reconstruction filter).
     let jx = rng_next(&rng);
@@ -133,8 +162,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     w = mis_power(prev_pdf, env_prob * env_pdf(dir));
                 }
                 radiance += throughput * env_radiance_dir(dir) * w;
+                spec_add(throughput.x * env_radiance_dir(dir).x * w);
             } else {
                 radiance += throughput * params.env;
+                spec_add(throughput.x * params.env.x);
             }
             break;
         }
@@ -155,6 +186,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 w = mis_power(prev_pdf, p_light);
             }
             radiance += throughput * mat.emission * w;
+            spec_add(throughput.x * mat.emission.x * w);
         }
         if (bounce == params.max_bounces) {
             break;
@@ -194,6 +226,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
                     let p_bsdf = bsdf_pdf(mat, wo, wi);
                     radiance += throughput * f * cos_s * le * mis_power(p_light, p_bsdf) / p_light;
+                    spec_add(throughput.x * f.x * cos_s * le.x * mis_power(p_light, p_bsdf) / p_light);
                 }
             }
         }
@@ -212,6 +245,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let f = bsdf_eval(mat, wo, wi);
                     let p_bsdf = bsdf_pdf(mat, wo, wi);
                     radiance += throughput * f * cos_s * es.rgb * mis_power(p_env, p_bsdf) / p_env;
+                    spec_add(throughput.x * f.x * cos_s * es.rgb.x * mis_power(p_env, p_bsdf) / p_env);
                 }
             }
         }
@@ -223,8 +257,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var bs: BsdfSample;
         if (glass) {
             // Entering glass when the ray comes from outside (front); eta = n_t / n_i.
-            let eta = select(1.0 / mat.ior, mat.ior, front);
+            // Dispersion: the Cauchy index at the hero wavelength (spectral mode only).
+            let dispersive = spectral && mat.cauchy_b > 0.0;
+            let ior_eff = select(mat.ior, cauchy_ior(mat.ior, mat.cauchy_b, SPEC_LAMBDA.x), dispersive);
+            let eta = select(1.0 / ior_eff, ior_eff, front);
             bs = glass_sample(wo, eta, u1);
+            // The first dispersive interaction splits the wavelengths: keep the hero only.
+            if (dispersive && !SPEC_DISP) {
+                SPEC_DISP = true;
+                SPEC_WL = vec4<f32>(1.0, 0.0, 0.0, 0.0);
+            }
         } else {
             bs = bsdf_sample(mat, wo, u1, u2, uc);
         }
@@ -253,6 +295,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    if (spectral) {
+        // Hero-wavelength estimate of XYZ. Undispersed radiance is averaged over the four
+        // wavelengths; after a dispersive split only the hero's term is kept, with weight 1.
+        let range = LAMBDA_MAX - LAMBDA_MIN;
+        var xyz = vec3<f32>(0.0);
+        for (var i = 0u; i < 4u; i++) {
+            let w_post = select(0.25, 1.0, SPEC_DISP);
+            xyz += cie_xyz(SPEC_LAMBDA[i]) * (SPEC_PRE * 0.25 + SPEC_POST[i] * w_post);
+        }
+        radiance = spectral_xyz_to_rgb(xyz * range / CMF_NORM_Y);
+    }
     var acc = accum[pixel];
     if (params.frame_index == 0u) {
         acc = vec4<f32>(0.0);
