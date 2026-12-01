@@ -65,6 +65,19 @@ impl Default for PathTracerOptions {
     }
 }
 
+impl PathTracerOptions {
+    /// Preview preset: two bounces, NEE kept on. Direct light and one bounce of
+    /// indirect light, so it is much cheaper per sample than the default. It is
+    /// noisier at the same sample count and is not the reference image; use the
+    /// default options for final quality.
+    pub fn preview() -> Self {
+        Self {
+            max_bounces: 2,
+            ..Default::default()
+        }
+    }
+}
+
 /// GPU path tracer for one scene and image size.
 pub struct PathTracer {
     settings: RenderSettings,

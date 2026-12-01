@@ -229,8 +229,14 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 seed: args.get("--seed", d.seed)?,
             };
             let spp: u32 = args.get("--spp", 64)?;
+            // --preview: two bounces unless --bounces overrides it (see PathTracerOptions::preview).
+            let default_bounces = if args.has("--preview") {
+                PathTracerOptions::preview().max_bounces
+            } else {
+                DEFAULT_MAX_BOUNCES
+            };
             let opts = PathTracerOptions {
-                max_bounces: args.get("--bounces", DEFAULT_MAX_BOUNCES)?,
+                max_bounces: args.get("--bounces", default_bounces)?,
                 use_bvh: !args.has("--brute"),
                 use_nee: !args.has("--no-nee"),
                 wavefront: args.has("--wavefront"),
