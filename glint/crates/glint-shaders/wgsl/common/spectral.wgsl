@@ -56,3 +56,15 @@ fn spectral_xyz_to_rgb(xyz: vec3<f32>) -> vec3<f32> {
     );
     return rgb * WHITE_BALANCE;
 }
+
+// Albedo spectrum at each hero wavelength from the material's sigmoid-polynomial
+// coefficients (CPU twin glint_spectral::sigmoid_spectrum, t = (λ − 360) / 470).
+fn spec_factor(c: vec3<f32>, l: vec4<f32>) -> vec4<f32> {
+    var out = vec4<f32>(0.0);
+    for (var i = 0u; i < 4u; i++) {
+        let t = (l[i] - LAMBDA_MIN) / (LAMBDA_MAX - LAMBDA_MIN);
+        let x = c.x * t * t + c.y * t + c.z;
+        out[i] = 0.5 + x / (2.0 * sqrt(1.0 + x * x));
+    }
+    return out;
+}

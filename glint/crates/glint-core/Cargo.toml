@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
+glint-spectral.workspace = true
 
 [lints]
 workspace = true

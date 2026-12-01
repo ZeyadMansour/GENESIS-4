@@ -56,16 +56,20 @@ const SHADOW_EPS: f32 = 1e-3;
 // (SPEC_WL = (1, 0, 0, 0)) and radiance goes to SPEC_POST[i] per wavelength.
 var<private> SPEC_LAMBDA: vec4<f32>;
 var<private> SPEC_WL: vec4<f32>;
-var<private> SPEC_PRE: f32;
+var<private> SPEC_PRE: vec4<f32>;
 var<private> SPEC_POST: vec4<f32>;
 var<private> SPEC_DISP: bool;
+// Per-wavelength albedo factor of the path so far (spectral mode).
+var<private> SPEC_TP: vec4<f32>;
 
-// Route one grey radiance contribution to the spectral accumulators.
-fn spec_add(c: f32) {
+// Route one radiance contribution (grey c, per-wavelength vertex factor m) to the
+// spectral accumulators.
+fn spec_add(c: f32, m: vec4<f32>) {
+    let v = vec4<f32>(c) * SPEC_TP * m;
     if (SPEC_DISP) {
-        SPEC_POST += vec4<f32>(c) * SPEC_WL;
+        SPEC_POST += v * SPEC_WL;
     } else {
-        SPEC_PRE += c;
+        SPEC_PRE += v;
     }
 }
 
@@ -117,7 +121,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel = py * params.width + px;
     var rng = rng_init(pixel, params.frame_index, params.seed, (params.flags & FLAG_SOBOL) != 0u);
     let spectral = (params.flags & FLAG_SPECTRAL) != 0u;
-    SPEC_PRE = 0.0;
+    SPEC_PRE = vec4<f32>(0.0);
+    SPEC_TP = vec4<f32>(1.0);
     SPEC_POST = vec4<f32>(0.0);
     SPEC_WL = vec4<f32>(1.0);
     SPEC_DISP = false;
@@ -162,17 +167,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     w = mis_power(prev_pdf, env_prob * env_pdf(dir));
                 }
                 radiance += throughput * env_radiance_dir(dir) * w;
-                spec_add(throughput.x * env_radiance_dir(dir).x * w);
+                spec_add(throughput.x * env_radiance_dir(dir).x * w, vec4<f32>(1.0));
             } else {
                 radiance += throughput * params.env;
-                spec_add(throughput.x * params.env.x);
+                spec_add(throughput.x * params.env.x, vec4<f32>(1.0));
             }
             break;
         }
         let p = org + dir * hit.t;
         let ng = hit_normal(hit, p);
         let lod = texture_lod(hit, p, ng, dir);
-        let mat = material_at(hit, p, lod);
+        let mat_in = material_at(hit, p, lod);
+        var mat = mat_in;
+        // Spectral mode: the albedo colour is applied per wavelength (af); the BSDF uses white.
+        var af = vec4<f32>(1.0);
+        if (spectral && mat_in.transmission < 0.5) {
+            af = spec_factor(vec3<f32>(mat_in.spec0, mat_in.spec1, mat_in.spec2), SPEC_LAMBDA);
+            mat.albedo = vec3<f32>(1.0);
+        }
         let front = dot(ng, dir) < 0.0;
 
         // Emission from the front side, MIS-weighted against area NEE when reached by BSDF sampling.
@@ -186,7 +198,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 w = mis_power(prev_pdf, p_light);
             }
             radiance += throughput * mat.emission * w;
-            spec_add(throughput.x * mat.emission.x * w);
+            spec_add(throughput.x * mat.emission.x * w, vec4<f32>(1.0));
         }
         if (bounce == params.max_bounces) {
             break;
@@ -226,7 +238,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
                     let p_bsdf = bsdf_pdf(mat, wo, wi);
                     radiance += throughput * f * cos_s * le * mis_power(p_light, p_bsdf) / p_light;
-                    spec_add(throughput.x * f.x * cos_s * le.x * mis_power(p_light, p_bsdf) / p_light);
+                    spec_add(throughput.x * f.x * cos_s * le.x * mis_power(p_light, p_bsdf) / p_light, af);
                 }
             }
         }
@@ -245,7 +257,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let f = bsdf_eval(mat, wo, wi);
                     let p_bsdf = bsdf_pdf(mat, wo, wi);
                     radiance += throughput * f * cos_s * es.rgb * mis_power(p_env, p_bsdf) / p_env;
-                    spec_add(throughput.x * f.x * cos_s * es.rgb.x * mis_power(p_env, p_bsdf) / p_env);
+                    spec_add(throughput.x * f.x * cos_s * es.rgb.x * mis_power(p_env, p_bsdf) / p_env, af);
                 }
             }
         }
@@ -274,6 +286,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
         }
         throughput *= bs.f * abs(bs.wi.z) / bs.pdf;
+        SPEC_TP *= af;
         // A specular bounce gets full emission weight: the light was not sampled here.
         prev_pdf = select(bs.pdf, 1e15, glass);
         prev_pos = p;
@@ -292,6 +305,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
             throughput /= q;
+            SPEC_TP /= q;
         }
     }
 
@@ -302,7 +316,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         var xyz = vec3<f32>(0.0);
         for (var i = 0u; i < 4u; i++) {
             let w_post = select(0.25, 1.0, SPEC_DISP);
-            xyz += cie_xyz(SPEC_LAMBDA[i]) * (SPEC_PRE * 0.25 + SPEC_POST[i] * w_post);
+            xyz += cie_xyz(SPEC_LAMBDA[i]) * (SPEC_PRE[i] * 0.25 + SPEC_POST[i] * w_post);
         }
         radiance = spectral_xyz_to_rgb(xyz * range / CMF_NORM_Y);
     }

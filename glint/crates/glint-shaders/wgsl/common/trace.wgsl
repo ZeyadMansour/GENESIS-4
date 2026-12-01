@@ -65,6 +65,10 @@ struct GpuMaterial {
     ior: f32,
     transmission: f32,
     cauchy_b: f32,
+    spec0: f32,
+    spec1: f32,
+    spec2: f32,
+    _p3: f32,
 }
 
 // Per-corner vertex attributes (3 per triangle); CPU twin glint_core::gpu_types::VertexAttr (32 bytes).

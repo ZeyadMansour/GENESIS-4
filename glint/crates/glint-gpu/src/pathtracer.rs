@@ -253,7 +253,8 @@ impl PathTracer {
     ) -> Result<Self, GpuError> {
         ctx.check_alive()?;
         if opts.spectral {
-            // Spectral transport treats every channel as one spectrum, so colour must be grey.
+            // Spectral transport: coloured diffuse albedo is uplifted per wavelength (exact for
+            // diffuse). Emission, metals, the environment and textures must be grey or absent.
             let grey = |c: [f32; 3]| c[0] == c[1] && c[1] == c[2];
             let textured = scene
                 .materials
@@ -262,13 +263,13 @@ impl PathTracer {
             if !scene
                 .materials
                 .iter()
-                .all(|m| grey(m.albedo) && grey(m.emission))
+                .all(|m| (m.metallic == 0.0 || grey(m.albedo)) && grey(m.emission))
                 || !grey(scene.environment)
                 || scene.envmap.is_some()
                 || textured
             {
                 return Err(GpuError::Validation(
-                    "spectral mode needs grey albedo and emission, a constant environment and no textures"
+                    "spectral mode needs grey emission and metals, a constant environment and no textures"
                         .into(),
                 ));
             }

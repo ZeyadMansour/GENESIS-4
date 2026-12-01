@@ -177,3 +177,151 @@ mod tests {
         }
     }
 }
+
+/// Sigmoid-polynomial reflectance spectrum (Jakob & Hanika 2019): s(λ) = σ(c0·t² + c1·t + c2),
+/// with t = (λ − 360) / 470 and σ(x) = ½ + x / (2√(1 + x²)), so 0 < s < 1.
+pub fn sigmoid_spectrum(c: [f32; 3], lambda_nm: f32) -> f32 {
+    let t = (lambda_nm - LAMBDA_MIN_NM) / (LAMBDA_MAX_NM - LAMBDA_MIN_NM);
+    let x = c[0] * t * t + c[1] * t + c[2];
+    0.5 + x / (2.0 * (1.0 + x * x).sqrt())
+}
+
+/// RGB (white-balanced, linear sRGB) that a spectrum reflects under the equal-energy
+/// white light used throughout Glint. Integrates the CMFs at 1 nm steps.
+pub fn spectrum_rgb(c: [f32; 3]) -> [f32; 3] {
+    let mut xyz = [0.0f32; 3];
+    let mut l = LAMBDA_MIN_NM;
+    while l <= LAMBDA_MAX_NM {
+        let cm = cie_xyz(l);
+        let s = sigmoid_spectrum(c, l);
+        for k in 0..3 {
+            xyz[k] += cm[k] * s;
+        }
+        l += 1.0;
+    }
+    spectral_xyz_to_rgb(xyz.map(|v| v / CMF_NORM_Y))
+}
+
+/// Coefficients whose spectrum reflects the RGB `rgb` (each component in [0, 1]).
+/// Greys use the closed form; other colours are fitted with Levenberg–Marquardt.
+pub fn uplift(rgb: [f32; 3]) -> [f32; 3] {
+    let target = rgb.map(|v| v.clamp(1e-4, 0.9999));
+    let mean = (target[0] + target[1] + target[2]) / 3.0;
+    let grey = |g: f32| {
+        let d = g - 0.5;
+        [0.0, 0.0, 2.0 * d / (1.0 - 4.0 * d * d).sqrt()]
+    };
+    let spread = target.iter().fold(0.0f32, |m, &v| m.max((v - mean).abs()));
+    if spread < 1e-4 {
+        return grey(mean);
+    }
+    let mut c = grey(mean);
+    let residual = |c: [f32; 3]| {
+        let r = spectrum_rgb(c);
+        [r[0] - target[0], r[1] - target[1], r[2] - target[2]]
+    };
+    let norm2 = |r: [f32; 3]| r.iter().map(|v| v * v).sum::<f32>();
+    let mut r = residual(c);
+    let mut mu = 1e-3f32;
+    for _ in 0..60 {
+        if norm2(r) < 1e-10 {
+            break;
+        }
+        // Jacobian by central differences.
+        let h = 1e-3f32;
+        let mut jac = [[0.0f32; 3]; 3]; // jac[k] = d r / d c_k
+        for k in 0..3 {
+            let mut cp = c;
+            let mut cm = c;
+            cp[k] += h;
+            cm[k] -= h;
+            let (rp, rm) = (residual(cp), residual(cm));
+            for i in 0..3 {
+                jac[k][i] = (rp[i] - rm[i]) / (2.0 * h);
+            }
+        }
+        // Normal equations (JᵀJ + μ·diag) δ = −Jᵀ r, solved by Cramer's rule.
+        let mut a = [[0.0f32; 3]; 3];
+        let mut b = [0.0f32; 3];
+        for k in 0..3 {
+            for m in 0..3 {
+                a[k][m] = (0..3).map(|i| jac[k][i] * jac[m][i]).sum::<f32>();
+            }
+            a[k][k] += mu;
+            b[k] = -(0..3).map(|i| jac[k][i] * r[i]).sum::<f32>();
+        }
+        let det = |m: [[f32; 3]; 3]| {
+            m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+                - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+                + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+        };
+        let d = det(a);
+        if d.abs() < 1e-20 {
+            break;
+        }
+        let mut delta = [0.0f32; 3];
+        for col in 0..3 {
+            let mut m = a;
+            for row in 0..3 {
+                m[row][col] = b[row];
+            }
+            delta[col] = det(m) / d;
+        }
+        let cand = [c[0] + delta[0], c[1] + delta[1], c[2] + delta[2]];
+        let rc = residual(cand);
+        if norm2(rc) < norm2(r) {
+            c = cand;
+            r = rc;
+            mu = (mu * 0.3).max(1e-9);
+        } else {
+            mu *= 10.0;
+            if mu > 1e8 {
+                break;
+            }
+        }
+    }
+    c
+}
+
+#[cfg(test)]
+mod uplift_tests {
+    use super::*;
+
+    #[test]
+    fn greys_round_trip_exactly() {
+        for g in [0.05f32, 0.18, 0.5, 0.77, 0.95] {
+            let c = uplift([g; 3]);
+            let back = spectrum_rgb(c);
+            for v in back {
+                assert!((v - g).abs() < 1e-3, "grey {g}: {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spectrum_stays_in_unit_interval() {
+        let c = uplift([0.9, 0.2, 0.1]);
+        for l in (360..=830).step_by(10) {
+            let s = sigmoid_spectrum(c, l as f32);
+            assert!((0.0..=1.0).contains(&s), "{s} at {l} nm");
+        }
+    }
+
+    #[test]
+    fn coloured_targets_round_trip() {
+        let mut worst = 0.0f32;
+        for &r in &[0.1f32, 0.4, 0.7, 0.9] {
+            for &g in &[0.1f32, 0.4, 0.7, 0.9] {
+                for &b in &[0.1f32, 0.4, 0.7, 0.9] {
+                    let target = [r, g, b];
+                    let back = spectrum_rgb(uplift(target));
+                    for k in 0..3 {
+                        worst = worst.max((back[k] - target[k]).abs());
+                    }
+                }
+            }
+        }
+        eprintln!("worst uplift round-trip error: {worst:.5}");
+        assert!(worst < 0.01, "worst error {worst}");
+    }
+}

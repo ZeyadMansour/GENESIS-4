@@ -1127,3 +1127,68 @@ fn dispersion_makes_colour_fringes() {
         "dispersive {dispersive} vs grey {grey}"
     );
 }
+
+/// Coloured diffuse sphere under a uniform environment of 1: a convex object sees only
+/// the environment, so each pixel on the sphere is exactly its albedo. Checks the
+/// spectral uplifting pipeline (per-wavelength albedo) against the RGB path.
+#[test]
+fn spectral_uplifted_albedo_matches_rgb() {
+    let Some(ctx) = ctx() else { return };
+    let albedo = [0.8f32, 0.3, 0.2];
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 5.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let m = scene.add_material(albedo, [0.0; 3]);
+    scene.add_sphere([0.0; 3], 1.0, m);
+    scene.environment = [1.0; 3];
+    let centre_mean = |img: &[f32], w: u32, h: u32| {
+        // Central 16x16 pixels, all on the sphere.
+        let mut acc = [0.0f64; 3];
+        let mut n = 0.0f64;
+        for y in h / 2 - 8..h / 2 + 8 {
+            for x in w / 2 - 8..w / 2 + 8 {
+                let o = 3 * (y * w + x) as usize;
+                let p = [img[o], img[o + 1], img[o + 2]];
+                for c in 0..3 {
+                    acc[c] += p[c] as f64;
+                }
+                n += 1.0;
+            }
+        }
+        acc.map(|v| (v / n) as f32)
+    };
+    let spectral = render(
+        &ctx,
+        &scene,
+        (32, 32, 4),
+        1024,
+        PathTracerOptions {
+            max_bounces: 2,
+            spectral: true,
+            ..Default::default()
+        },
+    );
+    let rgb = render(
+        &ctx,
+        &scene,
+        (32, 32, 4),
+        64,
+        PathTracerOptions {
+            max_bounces: 2,
+            ..Default::default()
+        },
+    );
+    let s = centre_mean(&spectral, 32, 32);
+    let r = centre_mean(&rgb, 32, 32);
+    eprintln!("albedo {albedo:?}: spectral {s:?}, rgb {r:?}");
+    for c in 0..3 {
+        assert!(
+            (s[c] - albedo[c]).abs() < 0.02,
+            "spectral channel {c}: {s:?}"
+        );
+        assert!((r[c] - albedo[c]).abs() < 0.02, "rgb channel {c}: {r:?}");
+    }
+}
