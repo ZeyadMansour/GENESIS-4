@@ -34,6 +34,39 @@ mod web {
         JsError::new(&e.to_string())
     }
 
+    /// Full-quality options, or the two-bounce preview when `preview` is set.
+    fn preview_options(preview: bool) -> PathTracerOptions {
+        if preview {
+            PathTracerOptions::preview()
+        } else {
+            PathTracerOptions::default()
+        }
+    }
+
+    /// Parse glTF JSON with its external resources: `data` holds every resource
+    /// concatenated, and `lengths[i]` bytes belong to `names[i]`.
+    fn load_gltf(
+        json: &[u8],
+        names: Vec<String>,
+        lengths: Vec<u32>,
+        data: Vec<u8>,
+    ) -> Result<glint_io::gltf::GltfScene, JsError> {
+        if names.len() != lengths.len() {
+            return Err(JsError::new("names and lengths differ in length"));
+        }
+        let mut resources = std::collections::HashMap::new();
+        let mut at = 0usize;
+        for (name, len) in names.into_iter().zip(lengths) {
+            let end = at + len as usize;
+            let bytes = data
+                .get(at..end)
+                .ok_or_else(|| JsError::new("resource data is shorter than its lengths"))?;
+            resources.insert(name, bytes.to_vec());
+            at = end;
+        }
+        glint_io::gltf::load_from_memory(json, &resources).map_err(js_err)
+    }
+
     #[wasm_bindgen]
     impl GlintWeb {
         /// Create the engine on `canvas`. Rejects with a readable message if
@@ -44,7 +77,14 @@ mod web {
             brute_force: bool,
             preview: bool,
         ) -> Result<GlintWeb, JsError> {
-            Self::with_scene(canvas, Scene::cornell_box(), seed, brute_force, preview).await
+            Self::with_scene(
+                canvas,
+                Scene::cornell_box(),
+                seed,
+                brute_force,
+                preview_options(preview),
+            )
+            .await
         }
 
         /// Create the engine on a glTF scene. `json` is glTF JSON or a GLB. External
@@ -60,22 +100,41 @@ mod web {
             lengths: Vec<u32>,
             data: Vec<u8>,
         ) -> Result<GlintWeb, JsError> {
-            if names.len() != lengths.len() {
-                return Err(JsError::new("names and lengths differ in length"));
-            }
-            let mut resources = std::collections::HashMap::new();
-            let mut at = 0usize;
-            for (name, len) in names.into_iter().zip(lengths) {
-                let end = at + len as usize;
-                let bytes = data
-                    .get(at..end)
-                    .ok_or_else(|| JsError::new("resource data is shorter than its lengths"))?;
-                resources.insert(name, bytes.to_vec());
-                at = end;
-            }
-            let mut g = glint_io::gltf::load_from_memory(&json, &resources).map_err(js_err)?;
+            let mut g = load_gltf(&json, names, lengths, data)?;
             g.frame(0.0, 0.5);
-            Self::with_scene(canvas, g.scene, 1, false, preview).await
+            Self::with_scene(canvas, g.scene, 1, false, preview_options(preview)).await
+        }
+
+        /// Like `createGltf`, with an explicit mode and tile size. `mode`: 0 full,
+        /// 1 preview (two bounces), 2 ray-traced (one bounce, direct light only).
+        /// `tile`: tile edge in pixels; 0 keeps the default.
+        #[wasm_bindgen(js_name = createGltfMode)]
+        pub async fn create_gltf_mode(
+            canvas: web_sys::HtmlCanvasElement,
+            mode: u32,
+            tile: u32,
+            json: Vec<u8>,
+            names: Vec<String>,
+            lengths: Vec<u32>,
+            data: Vec<u8>,
+        ) -> Result<GlintWeb, JsError> {
+            let base = match mode {
+                0 => PathTracerOptions::default(),
+                1 => PathTracerOptions::preview(),
+                2 => PathTracerOptions::ray_traced(),
+                _ => {
+                    return Err(JsError::new(
+                        "mode must be 0 (full), 1 (preview) or 2 (ray-traced)",
+                    ));
+                }
+            };
+            let base = PathTracerOptions {
+                tile_size: if tile == 0 { base.tile_size } else { tile },
+                ..base
+            };
+            let mut g = load_gltf(&json, names, lengths, data)?;
+            g.frame(0.0, 0.5);
+            Self::with_scene(canvas, g.scene, 1, false, base).await
         }
 
         async fn with_scene(
@@ -83,7 +142,7 @@ mod web {
             scene: Scene,
             seed: u32,
             brute_force: bool,
-            preview: bool,
+            base: PathTracerOptions,
         ) -> Result<GlintWeb, JsError> {
             use glint_gpu::wgpu;
             let (width, height) = (canvas.width().max(1), canvas.height().max(1));
@@ -123,12 +182,6 @@ mod web {
                 width,
                 height,
                 seed,
-            };
-            // Preview: two bounces (see PathTracerOptions::preview); final: full quality.
-            let base = if preview {
-                PathTracerOptions::preview()
-            } else {
-                PathTracerOptions::default()
             };
             let opts = PathTracerOptions {
                 present_format: Some(format),
