@@ -76,6 +76,18 @@ impl PathTracerOptions {
             ..Default::default()
         }
     }
+
+    /// Ray-traced look: one bounce with direct-light sampling. Gives direct light
+    /// with hard and soft shadows from area lights, and mirror-like and glossy
+    /// reflections of lights and the environment. No global illumination: diffuse
+    /// light bouncing off other surfaces is not gathered. Much cheaper per sample
+    /// than the preview preset.
+    pub fn ray_traced() -> Self {
+        Self {
+            max_bounces: 1,
+            ..Default::default()
+        }
+    }
 }
 
 /// GPU path tracer for one scene and image size.

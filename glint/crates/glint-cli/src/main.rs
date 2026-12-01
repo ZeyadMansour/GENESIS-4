@@ -229,8 +229,11 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 seed: args.get("--seed", d.seed)?,
             };
             let spp: u32 = args.get("--spp", 64)?;
-            // --preview: two bounces unless --bounces overrides it (see PathTracerOptions::preview).
-            let default_bounces = if args.has("--preview") {
+            // --preview: two bounces; --ray-traced: one bounce (direct light, no GI).
+            // --bounces overrides either (see PathTracerOptions::preview / ray_traced).
+            let default_bounces = if args.has("--ray-traced") {
+                PathTracerOptions::ray_traced().max_bounces
+            } else if args.has("--preview") {
                 PathTracerOptions::preview().max_bounces
             } else {
                 DEFAULT_MAX_BOUNCES
