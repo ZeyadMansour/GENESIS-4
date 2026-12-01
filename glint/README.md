@@ -22,7 +22,7 @@ crates/
   glint-web       wasm-bindgen bindings
   glint-cli       `glint` native CLI
 web/              TypeScript API (src/glint.ts) + demo + browser smoke test
-docs/             architecture, web notes, benchmarks, reports, research notes
+docs/             BRIEF.md (standing brief), architecture, web, benchmarks, reports, research
 scripts/          build-web.sh, third_party.py
 ```
 
