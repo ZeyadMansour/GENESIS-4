@@ -5,9 +5,7 @@
 
 use crate::{
     bvh,
-    gpu_types::{
-        CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuSphere, GpuTriangle, VertexAttr,
-    },
+    gpu_types::{CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuTriangle, VertexAttr},
     math::*,
 };
 
@@ -134,6 +132,82 @@ pub struct Scene {
     pub emissive_textures: Vec<Vec<u8>>,
     /// Optional equirectangular environment map; replaces `environment` when set.
     pub envmap: Option<crate::envmap::EnvMap>,
+    /// Reusable meshes (prototypes), placed by [`Scene::instances`].
+    pub prototypes: Vec<Vec<Triangle>>,
+    /// Placed copies of prototypes. Instanced geometry cannot emit light.
+    pub instances: Vec<Instance>,
+}
+
+/// A placed copy of a prototype mesh (see [`Scene::add_instance`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Instance {
+    /// Index into [`Scene::prototypes`].
+    pub prototype: u32,
+    /// Object-to-world affine transform, column-major (`transform[c][r]`).
+    pub transform: [[f32; 4]; 4],
+}
+
+const IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// Inverse of a column-major affine transform (3×3 by cofactors, translation by -inv·t).
+pub fn affine_inverse(m: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let (a, b, c) = (
+        [m[0][0], m[0][1], m[0][2]],
+        [m[1][0], m[1][1], m[1][2]],
+        [m[2][0], m[2][1], m[2][2]],
+    );
+    let det = dot(a, cross(b, c));
+    let inv_det = 1.0 / det;
+    // Rows of M⁻¹ are (b×c, c×a, a×b) / det; columns of the inverse are stored below.
+    let r0 = scale(cross(b, c), inv_det);
+    let r1 = scale(cross(c, a), inv_det);
+    let r2 = scale(cross(a, b), inv_det);
+    // M⁻¹ = [[r0.x, r0.y, r0.z], [r1..], [r2..]] as rows; transpose into columns.
+    let lin = [
+        [r0[0], r1[0], r2[0]],
+        [r0[1], r1[1], r2[1]],
+        [r0[2], r1[2], r2[2]],
+    ];
+    let t = [m[3][0], m[3][1], m[3][2]];
+    let it = [0, 1, 2].map(|i| -(lin[0][i] * t[0] + lin[1][i] * t[1] + lin[2][i] * t[2]));
+    [
+        [lin[0][0], lin[0][1], lin[0][2], 0.0],
+        [lin[1][0], lin[1][1], lin[1][2], 0.0],
+        [lin[2][0], lin[2][1], lin[2][2], 0.0],
+        [it[0], it[1], it[2], 1.0],
+    ]
+}
+
+/// World-space bounds of a local box under an affine transform.
+pub fn transformed_bounds(local: &bvh::Aabb, m: &[[f32; 4]; 4]) -> bvh::Aabb {
+    let mut out = bvh::Aabb::EMPTY;
+    for k in 0..8 {
+        let p = [
+            if k & 1 == 0 {
+                local.min[0]
+            } else {
+                local.max[0]
+            },
+            if k & 2 == 0 {
+                local.min[1]
+            } else {
+                local.max[1]
+            },
+            if k & 4 == 0 {
+                local.min[2]
+            } else {
+                local.max[2]
+            },
+        ];
+        let w = [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
+        out = out.union(bvh::Aabb { min: w, max: w });
+    }
+    out
 }
 
 /// Flattened, GPU-ready scene data.
@@ -147,8 +221,9 @@ pub struct GpuScene {
     pub light_area: f32,
     /// Triangles in BVH leaf order.
     pub triangles: Vec<GpuTriangle>,
-    /// Spheres.
-    pub spheres: Vec<GpuSphere>,
+    /// Auxiliary records, one `vec4` each: header, spheres (2 entries each), then
+    /// instances (7 entries each). See [`Scene::to_gpu`] for the layout.
+    pub aux: Vec<[f32; 4]>,
     /// Materials.
     pub materials: Vec<GpuMaterial>,
     /// Three attributes per triangle, in triangle order.
@@ -187,6 +262,8 @@ impl Scene {
             normal_textures: Vec::new(),
             emissive_textures: Vec::new(),
             envmap: None,
+            prototypes: Vec::new(),
+            instances: Vec::new(),
         }
     }
 
@@ -464,20 +541,99 @@ impl Scene {
         "soup",
     ];
 
-    /// Build the BVH and flatten into GPU buffers.
+    /// Add a reusable mesh. Errors for an empty mesh or one that emits light
+    /// (instanced geometry is not in the light list).
+    pub fn add_prototype(&mut self, triangles: Vec<Triangle>) -> Result<u32, String> {
+        if triangles.is_empty() {
+            return Err("empty prototype".into());
+        }
+        let emits = triangles.iter().any(|t| {
+            let m = &self.materials[t.material as usize];
+            m.emission.iter().any(|&e| e > 0.0) || m.emissive_tex.is_some()
+        });
+        if emits {
+            return Err("instanced prototypes cannot emit light".into());
+        }
+        self.prototypes.push(triangles);
+        Ok((self.prototypes.len() - 1) as u32)
+    }
+
+    /// Place prototype `prototype` with an object-to-world affine transform
+    /// (column-major, `transform[c][r]`, last row `[0, 0, 0, 1]`).
+    pub fn add_instance(&mut self, prototype: u32, transform: [[f32; 4]; 4]) -> u32 {
+        self.instances.push(Instance {
+            prototype,
+            transform,
+        });
+        (self.instances.len() - 1) as u32
+    }
+
+    /// Build the two-level acceleration structure and flatten everything into GPU
+    /// buffers.
+    ///
+    /// Triangles: the static geometry (if any) comes first, then each prototype.
+    /// Each mesh has its own BVH (BLAS); all nodes share one array with absolute
+    /// indices. Instances are placed by a TLAS over their world bounds, appended to
+    /// the same node array. `aux` holds, as `vec4`s: a header
+    /// `[tlas_root, instance_count, sphere_count, _]` (integers as numeric f32 values), then per sphere `[centre, radius]` and `[material, _, _, _]`, then per
+    /// instance: 3 rows of the inverse transform (`row_r = (inv[0][r], inv[1][r], inv[2][r], inv[3][r])`),
+    /// the three columns of the forward 3×3 (for normals), and `[blas_root, _, _, _]`.
+    /// Instance 0 is the static geometry with the identity transform, when present.
     pub fn to_gpu(&self) -> GpuScene {
-        let mut tris = self.triangles.clone();
-        let nodes = bvh::build(&mut tris);
-        let triangles: Vec<GpuTriangle> = tris.iter().map(GpuTriangle::from).collect();
-        // Emitters are collected after the BVH reorder, so indices match the GPU buffer.
+        let mut protos: Vec<Vec<Triangle>> = Vec::new();
+        if !self.triangles.is_empty() {
+            protos.push(self.triangles.clone());
+        }
+        let static_protos = protos.len() as u32;
+        let static_tris = protos.first().map_or(0, |p| p.len());
+        protos.extend(self.prototypes.iter().cloned());
+
+        let mut nodes: Vec<GpuBvhNode> = Vec::new();
+        let mut triangles: Vec<GpuTriangle> = Vec::new();
+        let mut vertex_attrs: Vec<VertexAttr> = Vec::new();
+        let mut roots: Vec<u32> = Vec::new();
+        let mut local_bounds: Vec<bvh::Aabb> = Vec::new();
+        for tris_in in &protos {
+            let mut tris = tris_in.clone();
+            let local = bvh::build(&mut tris);
+            let node_base = nodes.len() as u32;
+            let tri_base = triangles.len() as u32;
+            roots.push(node_base);
+            local_bounds.push(bvh::Aabb {
+                min: local[0].bmin,
+                max: local[0].bmax,
+            });
+            for mut n in local {
+                if n.count > 0 {
+                    n.left_first += tri_base;
+                } else {
+                    n.left_first += node_base;
+                }
+                nodes.push(n);
+            }
+            for t in &tris {
+                triangles.push(GpuTriangle::from(t));
+                let flat = normalize(cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0])));
+                for k in 0..3 {
+                    let n = t.n.map_or(flat, |n| normalize(n[k]));
+                    let uv = t.uv.map_or([0.0, 0.0], |u| u[k]);
+                    vertex_attrs.push(VertexAttr {
+                        n,
+                        u: uv[0],
+                        v: [uv[1], 0.0],
+                        _p: [0.0; 2],
+                    });
+                }
+            }
+        }
+
+        // Emitters: static geometry only (it occupies the first triangles).
         let mut emitters = Vec::new();
         let mut cdf = 0.0f32;
-        for (i, t) in triangles.iter().enumerate() {
+        for (i, t) in triangles.iter().enumerate().take(static_tris) {
             let mat = &self.materials[t.material as usize];
-            let emissive = mat.emission.iter().any(|&e| e > 0.0) || mat.emissive_tex.is_some();
-            if emissive {
-                let (e1, e2) = (t.e1, t.e2);
-                let area = 0.5 * length(cross(e1, e2));
+            if mat.emission.iter().any(|&e| e > 0.0) || mat.emissive_tex.is_some() {
+                let area = 0.5 * length(cross(t.e1, t.e2));
                 cdf += area;
                 emitters.push(GpuEmitter {
                     tri: i as u32,
@@ -487,39 +643,58 @@ impl Scene {
                 });
             }
         }
-        // Per-corner attributes in the reordered triangle order. Flat triangles get
-        // their geometric normal at every corner, so shading is uniform.
-        let mut vertex_attrs = Vec::with_capacity(self.triangles.len() * 3);
-        for t in &tris {
-            let flat = normalize(cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0])));
-            for k in 0..3 {
-                let n = t.n.map_or(flat, |n| normalize(n[k]));
-                let uv = t.uv.map_or([0.0, 0.0], |u| u[k]);
-                vertex_attrs.push(VertexAttr {
-                    n,
-                    u: uv[0],
-                    v: [uv[1], 0.0],
-                    _p: [0.0; 2],
-                });
-            }
+
+        // Instance records: static geometry (identity) first, then user instances.
+        let mut records: Vec<(u32, [[f32; 4]; 4])> = Vec::new();
+        if static_protos == 1 {
+            records.push((0, IDENTITY));
         }
+        for inst in &self.instances {
+            records.push((inst.prototype + static_protos, inst.transform));
+        }
+        let inst_bounds: Vec<bvh::Aabb> = records
+            .iter()
+            .map(|(p, m)| transformed_bounds(&local_bounds[*p as usize], m))
+            .collect();
+        let tlas = bvh::build_tlas(&inst_bounds);
+        let tlas_base = nodes.len() as u32;
+        for mut n in tlas {
+            if n.count == 0 {
+                n.left_first += tlas_base;
+            }
+            nodes.push(n);
+        }
+
+        // Integers are stored as numeric f32 values (exact below 2^24), never as bit
+        // patterns: small integer bit patterns are denormal floats, which GPUs flush to zero.
+        let tlas_root = if records.is_empty() { 0 } else { tlas_base };
+        assert!(
+            nodes.len() < (1 << 24) && records.len() < (1 << 24),
+            "scene exceeds the exact-integer range of the aux layout"
+        );
+        let mut aux: Vec<[f32; 4]> = vec![[
+            tlas_root as f32,
+            records.len() as f32,
+            self.spheres.len() as f32,
+            0.0,
+        ]];
+        for s in &self.spheres {
+            aux.push([s.center[0], s.center[1], s.center[2], s.radius]);
+            aux.push([s.material as f32, 0.0, 0.0, 0.0]);
+        }
+        for (p, m) in &records {
+            let inv = affine_inverse(m);
+            aux.extend((0..3).map(|r| [inv[0][r], inv[1][r], inv[2][r], inv[3][r]]));
+            aux.extend(m.iter().take(3).map(|col| [col[0], col[1], col[2], 0.0]));
+            aux.push([roots[*p as usize] as f32, 0.0, 0.0, 0.0]);
+        }
+
         GpuScene {
             nodes,
             emitters,
             light_area: cdf,
             triangles,
-            spheres: self
-                .spheres
-                .iter()
-                .map(|s| GpuSphere {
-                    center: s.center,
-                    radius: s.radius,
-                    material: s.material,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                })
-                .collect(),
+            aux,
             materials: self
                 .materials
                 .iter()
@@ -646,5 +821,48 @@ mod tests {
         for n in Scene::BUILTIN_NAMES {
             assert!(Scene::builtin(n).is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod instancing_tests {
+    use super::*;
+
+    #[test]
+    fn affine_inverse_is_an_inverse() {
+        // A rotation about y, a non-uniform scale and a translation.
+        let (s, c) = 0.7f32.sin_cos();
+        let m = [
+            [2.0 * c, 0.0, -2.0 * s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, c, 0.0],
+            [3.0, -1.0, 2.0, 1.0],
+        ];
+        let inv = affine_inverse(&m);
+        for p in [[0.3f32, -0.7, 1.9], [5.0, 2.0, -3.0]] {
+            let w = [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r]);
+            let back = [0, 1, 2]
+                .map(|r| inv[0][r] * w[0] + inv[1][r] * w[1] + inv[2][r] * w[2] + inv[3][r]);
+            for k in 0..3 {
+                assert!((back[k] - p[k]).abs() < 1e-4, "{back:?} vs {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn instance_bounds_contain_transformed_geometry() {
+        let local = bvh::Aabb {
+            min: [-1.0; 3],
+            max: [1.0; 3],
+        };
+        let m = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 0.0, 0.0, 1.0],
+        ];
+        let b = transformed_bounds(&local, &m);
+        assert_eq!(b.min, [9.0, -1.0, -1.0]);
+        assert_eq!(b.max, [11.0, 1.0, 1.0]);
     }
 }

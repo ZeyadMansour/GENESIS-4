@@ -1,8 +1,9 @@
 // common/trace.wgsl
-// Scene buffers and ray/scene intersection: triangles (BVH or brute force)
-// and spheres. CPU twins: glint_core::intersect (checked by GPU tests).
+// Scene buffers and ray/scene intersection: a two-level BVH (TLAS over instances,
+// BLAS per prototype, static geometry is instance 0) and spheres. CPU twins:
+// glint_core::intersect and glint_core::scene::Scene::to_gpu (checked by GPU tests).
 //
-// Inputs (group 0): @1 camera, @2 BVH nodes, @3 triangles, @4 spheres,
+// Inputs (group 0): @1 camera, @2 BVH nodes, @3 triangles, @4 aux (spheres, instances),
 //   @5 materials; @0 PathParams is declared by the including kernel.
 // Outputs: `Hit` records. Invariants:
 //   * BVH layout: interior node => children `left_first`, `left_first + 1`;
@@ -20,6 +21,7 @@ const TEXTURE_SIZE: u32 = 1024u;
 const KIND_MISS: u32 = 0u;
 const KIND_TRIANGLE: u32 = 1u;
 const KIND_SPHERE: u32 = 2u;
+const NO_INSTANCE: u32 = 0xffffffffu;
 
 struct CameraUniforms {
     origin: vec3<f32>,
@@ -46,15 +48,6 @@ struct GpuTriangle {
     _p0: u32,
     e2: vec3<f32>,
     _p1: u32,
-}
-
-struct GpuSphere {
-    center: vec3<f32>,
-    radius: f32,
-    material: u32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
 }
 
 // Principled material; CPU twin glint_core::gpu_types::GpuMaterial (48 bytes).
@@ -112,7 +105,8 @@ const FLAG_ENVMAP: u32 = 8u;
 @group(0) @binding(1) var<uniform> camera: CameraUniforms;
 @group(0) @binding(2) var<storage, read> bvh_nodes: array<GpuBvhNode>;
 @group(0) @binding(3) var<storage, read> triangles: array<GpuTriangle>;
-@group(0) @binding(4) var<storage, read> spheres: array<GpuSphere>;
+// Spheres and instance records (see glint_core::scene::Scene::to_gpu for the layout).
+@group(0) @binding(4) var<storage, read> aux: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read> materials: array<GpuMaterial>;
 @group(0) @binding(8) var<storage, read> vattr: array<VertexAttr>;
 @group(0) @binding(9) var base_tex: texture_2d_array<f32>;
@@ -130,6 +124,8 @@ struct Hit {
     kind: u32,
     index: u32,
     material: u32,
+    // Instance index of a triangle hit (NO_INSTANCE = identity, used by the brute-force path and spheres).
+    inst: u32,
 }
 
 // Distance to the triangle, or T_MAX on miss. Two-sided.
@@ -158,10 +154,10 @@ fn intersect_triangle(o: vec3<f32>, d: vec3<f32>, tri: GpuTriangle, tmax: f32) -
 }
 
 // Nearest hit distance in (T_MIN, tmax), or T_MAX; works from inside.
-fn intersect_sphere(o: vec3<f32>, d: vec3<f32>, s: GpuSphere, tmax: f32) -> f32 {
-    let oc = o - s.center;
+fn intersect_sphere(o: vec3<f32>, d: vec3<f32>, center: vec3<f32>, radius: f32, tmax: f32) -> f32 {
+    let oc = o - center;
     let b = dot(oc, d);
-    let c = dot(oc, oc) - s.radius * s.radius;
+    let c = dot(oc, oc) - radius * radius;
     let disc = b * b - c;
     if (disc < 0.0) {
         return T_MAX;
@@ -196,22 +192,24 @@ fn intersect_scene(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> Hit {
     hit.kind = KIND_MISS;
     hit.index = 0u;
     hit.material = 0u;
+    hit.inst = NO_INSTANCE;
 
     for (var i = 0u; i < params.sphere_count; i++) {
-        let t = intersect_sphere(o, d, spheres[i], hit.t);
+        let c = aux[1u + 2u * i];
+        let t = intersect_sphere(o, d, c.xyz, c.w, hit.t);
         if (t < hit.t) {
             hit.t = t;
             hit.kind = KIND_SPHERE;
             hit.index = i;
-            hit.material = spheres[i].material;
+            hit.material = u32(aux[2u + 2u * i].x);
         }
     }
 
     if (params.tri_count == 0u) {
         return hit;
     }
-
     if ((params.flags & FLAG_USE_BVH) == 0u) {
+        // Validation path: every triangle at identity transform (not valid with instances).
         for (var i = 0u; i < params.tri_count; i++) {
             let t = intersect_triangle(o, d, triangles[i], hit.t);
             if (t < hit.t) {
@@ -223,13 +221,79 @@ fn intersect_scene(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> Hit {
         }
         return hit;
     }
+    return intersect_tlas(o, d, hit);
+}
 
-    // Replace exact zeros so 0 * inf cannot produce NaN in the slab test.
+// ---- Two-level traversal: TLAS over instances, BLAS per prototype -----------------------
+// Instance i: base = 1 + 2·sphere_count + 7·i in aux. Rows 0..2 of the inverse transform
+// (row r = (inv[0][r], inv[1][r], inv[2][r], inv[3][r])), columns 0..2 of the forward 3×3
+// (for normals and tangents), and the prototype's BLAS root in .x of entry 6.
+
+fn inst_base(i: u32) -> u32 {
+    return 1u + 2u * params.sphere_count + 7u * i;
+}
+
+fn inst_root(i: u32) -> u32 {
+    return u32(aux[inst_base(i) + 6u].x);
+}
+
+fn inst_to_local_point(i: u32, p: vec3<f32>) -> vec3<f32> {
+    let b = inst_base(i);
+    let r0 = aux[b];
+    let r1 = aux[b + 1u];
+    let r2 = aux[b + 2u];
+    return vec3<f32>(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+
+fn inst_to_local_dir(i: u32, d: vec3<f32>) -> vec3<f32> {
+    let b = inst_base(i);
+    return vec3<f32>(dot(aux[b].xyz, d), dot(aux[b + 1u].xyz, d), dot(aux[b + 2u].xyz, d));
+}
+
+// Forward 3×3 applied to a direction (not normalised).
+fn inst_to_world_dir(i: u32, v: vec3<f32>) -> vec3<f32> {
+    let b = inst_base(i);
+    return aux[b + 3u].xyz * v.x + aux[b + 4u].xyz * v.y + aux[b + 5u].xyz * v.z;
+}
+
+// Normal transform: cofactor of the forward 3×3 (equals det·M⁻ᵀ). Not normalised.
+fn inst_to_world_normal(i: u32, n: vec3<f32>) -> vec3<f32> {
+    let b = inst_base(i);
+    let a = aux[b + 3u].xyz;
+    let c1 = aux[b + 4u].xyz;
+    let c2 = aux[b + 5u].xyz;
+    return cross(c1, c2) * n.x + cross(c2, a) * n.y + cross(a, c1) * n.z;
+}
+
+fn hit_to_local_point(hit: Hit, p: vec3<f32>) -> vec3<f32> {
+    if (hit.inst == NO_INSTANCE) {
+        return p;
+    }
+    return inst_to_local_point(hit.inst, p);
+}
+
+fn hit_to_world_dir(hit: Hit, v: vec3<f32>) -> vec3<f32> {
+    if (hit.inst == NO_INSTANCE) {
+        return v;
+    }
+    return inst_to_world_dir(hit.inst, v);
+}
+
+fn hit_to_world_normal(hit: Hit, n: vec3<f32>) -> vec3<f32> {
+    if (hit.inst == NO_INSTANCE) {
+        return n;
+    }
+    return inst_to_world_normal(hit.inst, n);
+}
+
+// Closest triangle hit in one prototype's BLAS, for a ray given in its local frame.
+fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit) -> Hit {
+    var hit = hit_in;
     let safe_d = select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
     let inv_d = 1.0 / safe_d;
     var stack: array<u32, TRACE_STACK_SIZE>;
     var sp = 1u;
-    stack[0] = 0u;
+    stack[0] = root;
     while (sp > 0u) {
         sp = sp - 1u;
         let node = bvh_nodes[stack[sp]];
@@ -242,6 +306,7 @@ fn intersect_scene(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> Hit {
                     hit.kind = KIND_TRIANGLE;
                     hit.index = idx;
                     hit.material = triangles[idx].material;
+                    hit.inst = inst;
                 }
             }
         } else {
@@ -263,20 +328,55 @@ fn intersect_scene(o: vec3<f32>, d: vec3<f32>, tmax: f32) -> Hit {
     return hit;
 }
 
+// Closest triangle hit over all instances (TLAS leaves hold one instance each).
+fn intersect_tlas(o: vec3<f32>, d: vec3<f32>, hit_in: Hit) -> Hit {
+    var hit = hit_in;
+    if (u32(aux[0].y) == 0u) {
+        return hit;
+    }
+    let safe_d = select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
+    let inv_d = 1.0 / safe_d;
+    var stack: array<u32, TRACE_STACK_SIZE>;
+    var sp = 1u;
+    stack[0] = u32(aux[0].x);
+    while (sp > 0u) {
+        sp = sp - 1u;
+        let node = bvh_nodes[stack[sp]];
+        if (node.count > 0u) {
+            let inst = node.left_first;
+            hit = intersect_blas(inst_root(inst), inst_to_local_point(inst, o), inst_to_local_dir(inst, d), inst, hit);
+        } else {
+            let l = node.left_first;
+            let ln = bvh_nodes[l];
+            let rn = bvh_nodes[l + 1u];
+            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
+            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
+            if (tl <= tr) {
+                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
+                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
+            } else {
+                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
+                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
+            }
+        }
+    }
+    return hit;
+}
+
 // Geometric unit normal at the hit point `p` (triangle: front side by winding).
 fn hit_normal(hit: Hit, p: vec3<f32>) -> vec3<f32> {
     if (hit.kind == KIND_SPHERE) {
-        let s = spheres[hit.index];
-        return (p - s.center) / s.radius;
+        let s = aux[1u + 2u * hit.index];
+        return (p - s.xyz) / s.w;
     }
     let tri = triangles[hit.index];
-    return normalize(cross(tri.e1, tri.e2));
+    return normalize(hit_to_world_normal(hit, cross(tri.e1, tri.e2)));
 }
 
 // Barycentric coordinates (1 - b1 - b2, b1, b2) of point p on triangle hit.index.
-fn triangle_barycentrics(index: u32, p: vec3<f32>) -> vec3<f32> {
-    let tri = triangles[index];
-    let w = p - tri.v0;
+fn triangle_barycentrics(hit: Hit, p: vec3<f32>) -> vec3<f32> {
+    let tri = triangles[hit.index];
+    let w = hit_to_local_point(hit, p) - tri.v0;
     let d00 = dot(tri.e1, tri.e1);
     let d01 = dot(tri.e1, tri.e2);
     let d11 = dot(tri.e2, tri.e2);
@@ -294,11 +394,11 @@ fn shading_normal(hit: Hit, p: vec3<f32>, ng: vec3<f32>) -> vec3<f32> {
     if (hit.kind != KIND_TRIANGLE) {
         return ng;
     }
-    let b = triangle_barycentrics(hit.index, p);
+    let b = triangle_barycentrics(hit, p);
     let a0 = vattr[3u * hit.index];
     let a1 = vattr[3u * hit.index + 1u];
     let a2 = vattr[3u * hit.index + 2u];
-    let ns = b.x * a0.n + b.y * a1.n + b.z * a2.n;
+    let ns = hit_to_world_normal(hit, b.x * a0.n + b.y * a1.n + b.z * a2.n);
     if (dot(ns, ns) < 1e-20) {
         return ng;
     }
@@ -311,7 +411,7 @@ fn surface_uv(hit: Hit, p: vec3<f32>) -> vec2<f32> {
     if (hit.kind != KIND_TRIANGLE) {
         return vec2<f32>(0.0);
     }
-    let b = triangle_barycentrics(hit.index, p);
+    let b = triangle_barycentrics(hit, p);
     let a0 = vattr[3u * hit.index];
     let a1 = vattr[3u * hit.index + 1u];
     let a2 = vattr[3u * hit.index + 2u];
@@ -335,7 +435,10 @@ fn texture_lod(hit: Hit, p: vec3<f32>, ng: vec3<f32>, dir: vec3<f32>) -> f32 {
     let duv1 = vec2<f32>(a1.u, a1.v.x) - uv0;
     let duv2 = vec2<f32>(a2.u, a2.v.x) - uv0;
     let uv_area = 0.5 * abs(duv1.x * duv2.y - duv2.x * duv1.y);
-    let world_area = 0.5 * length(cross(tri.e1, tri.e2));
+    // World-space edges (exact for affine instances): their cross product is the world area.
+    let w1 = hit_to_world_dir(hit, tri.e1);
+    let w2 = hit_to_world_dir(hit, tri.e2);
+    let world_area = 0.5 * length(cross(w1, w2));
     if (uv_area <= 0.0 || world_area <= 0.0) {
         return 0.0;
     }
@@ -401,8 +504,9 @@ fn normal_mapped(hit: Hit, p: vec3<f32>, ns: vec3<f32>, mat: GpuMaterial, lod: f
         return ns;
     }
     let r = 1.0 / det;
-    var t = (tri.e1 * duv2.y - tri.e2 * duv1.y) * r;
-    var b = (tri.e2 * duv1.x - tri.e1 * duv2.x) * r;
+    // Tangent frame in the local triangle, carried to world space by the instance.
+    var t = hit_to_world_dir(hit, (tri.e1 * duv2.y - tri.e2 * duv1.y) * r);
+    var b = hit_to_world_dir(hit, (tri.e2 * duv1.x - tri.e1 * duv2.x) * r);
     t = normalize(t - ns * dot(ns, t));
     b = normalize(b - ns * dot(ns, b) - t * dot(t, b));
     let uv = surface_uv(hit, p);

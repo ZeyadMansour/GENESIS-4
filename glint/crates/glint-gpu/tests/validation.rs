@@ -682,3 +682,139 @@ fn sky_nee_matches_bsdf_only_sampling() {
         );
     }
 }
+
+/// Triangles of an axis-aligned box (yawed) using material `material` of `scene`.
+fn box_prototype(half: [f32; 3], material: u32) -> Vec<glint_core::Triangle> {
+    let mut tmp = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 1.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let m0 = tmp.add_material([1.0; 3], [0.0; 3]);
+    tmp.add_box([0.0; 3], half, 0.0, m0);
+    tmp.triangles
+        .into_iter()
+        .map(|t| glint_core::Triangle { material, ..t })
+        .collect()
+}
+
+/// Column-major affine matrix of a yaw rotation and a translation.
+fn yaw_transform(yaw: f32, t: [f32; 3]) -> [[f32; 4]; 4] {
+    let (s, c) = yaw.sin_cos();
+    [
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [t[0], t[1], t[2], 1.0],
+    ]
+}
+
+/// Instanced geometry renders like the same geometry flattened into static triangles:
+/// the two-level BVH (TLAS over BLAS) must find the same closest hits, and shading
+/// must transform normals and tangents consistently.
+#[test]
+fn instanced_geometry_matches_flattened_geometry() {
+    let Some(ctx) = ctx() else { return };
+    let mut base = Scene::cornell_box();
+    let mat = base.add_material([0.7, 0.3, 0.2], [0.0; 3]);
+    let proto = base
+        .add_prototype(box_prototype([0.25, 0.4, 0.25], mat))
+        .unwrap();
+    let transforms: Vec<[[f32; 4]; 4]> = (0..3)
+        .map(|k| {
+            yaw_transform(
+                0.4 * k as f32,
+                [-0.5 + 0.5 * k as f32, 0.4, 0.05 * k as f32],
+            )
+        })
+        .collect();
+    let mut instanced = base.clone();
+    for m in &transforms {
+        instanced.add_instance(proto, *m);
+    }
+    let mut flat = base.clone();
+    for m in &transforms {
+        for t in box_prototype([0.25, 0.4, 0.25], mat) {
+            let v = t.v.map(|p| {
+                [0, 1, 2].map(|r| m[0][r] * p[0] + m[1][r] * p[1] + m[2][r] * p[2] + m[3][r])
+            });
+            flat.triangles.push(glint_core::Triangle {
+                v,
+                material: mat,
+                n: None,
+                uv: None,
+            });
+        }
+    }
+    let spp = 64;
+    let a = render(&ctx, &instanced, (48, 48, 8), spp, Default::default());
+    let b = render(&ctx, &flat, (48, 48, 8), spp, Default::default());
+    let diff: f64 = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x - y).abs() as f64)
+        .sum::<f64>()
+        / a.len() as f64;
+    eprintln!("instanced vs flattened: mean |diff| {diff:.6}");
+    assert!(diff < 0.01, "mean difference {diff}");
+    assert!(metrics::mean_rgb(&a)[0] > 0.05, "image should not be empty");
+}
+
+/// 100 000 instances: the two-level structure builds and renders. Prints the build
+/// and render times (software adapter; not a performance figure).
+#[test]
+fn hundred_thousand_instances_build_and_render() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 12.0, 70.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 40.0,
+    });
+    let light = scene.add_material([0.0; 3], [8.0; 3]);
+    let mat = scene.add_material([0.5, 0.6, 0.8], [0.0; 3]);
+    scene.add_quad(
+        [-60.0, 30.0, -60.0],
+        [60.0, 30.0, -60.0],
+        [60.0, 30.0, 60.0],
+        [-60.0, 30.0, 60.0],
+        light,
+    );
+    let proto = scene
+        .add_prototype(box_prototype([0.4, 0.4, 0.4], mat))
+        .unwrap();
+    let side = 317; // 317² ≈ 100 k
+    for i in 0..side * side {
+        let (x, z) = (i % side, i / side);
+        let t = [x as f32 * 0.5 - 79.0, 0.4, z as f32 * 0.5 - 79.0];
+        scene.add_instance(proto, yaw_transform((i % 7) as f32 * 0.3, t));
+    }
+    let t0 = std::time::Instant::now();
+    let gpu = scene.to_gpu();
+    let build = t0.elapsed();
+    let t1 = std::time::Instant::now();
+    let img = render(&ctx, &scene, (64, 64, 3), 1, Default::default());
+    let render_time = t1.elapsed();
+    eprintln!(
+        "100k instances: {} triangles, CPU build {:.2} s, GPU render (1 spp, 64²) {:.2} s",
+        gpu.triangles.len(),
+        build.as_secs_f64(),
+        render_time.as_secs_f64()
+    );
+    // Instances share their prototype's triangles: the triangle buffer holds the box
+    // (12) and the light (2); the aux header records every placed instance.
+    assert_eq!(
+        gpu.triangles.len(),
+        14,
+        "prototype triangles are stored once"
+    );
+    // Every placed instance, plus the static light as instance 0.
+    assert_eq!(
+        gpu.aux[0][1] as usize,
+        side * side + 1,
+        "instance count in the aux header"
+    );
+    let lit = img.chunks_exact(3).filter(|p| p[2] > 0.01).count();
+    assert!(lit > 0, "some instanced geometry must be visible");
+}

@@ -24,8 +24,8 @@ pub mod sobol;
 pub mod texture;
 
 pub use gpu_types::{
-    CameraUniforms, FrameUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuSphere, GpuTriangle,
-    HashParams, PathParams,
+    CameraUniforms, FrameUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuTriangle, HashParams,
+    PathParams,
 };
 pub use scene::{Camera, GpuScene, Material, Scene, Sphere, Triangle};
 pub use settings::RenderSettings;

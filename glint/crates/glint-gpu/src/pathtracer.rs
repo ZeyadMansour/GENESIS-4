@@ -237,7 +237,7 @@ impl PathTracer {
         });
         let nodes = storage(device, "bvh-nodes", &gpu.nodes);
         let tris = storage(device, "triangles", &gpu.triangles);
-        let spheres = storage(device, "spheres", &gpu.spheres);
+        let aux = storage(device, "aux", &gpu.aux);
         let mats = storage(device, "materials", &gpu.materials);
         let emitters = storage(device, "emitters", &gpu.emitters);
         let vattrs = storage(device, "vertex-attrs", &gpu.vertex_attrs);
@@ -341,7 +341,7 @@ impl PathTracer {
             tile_h: 0,
             max_bounces: opts.max_bounces,
             rr_start_bounce: opts.rr_start_bounce,
-            sphere_count: gpu.spheres.len() as u32,
+            sphere_count: scene.spheres.len() as u32,
             tri_count: gpu.triangles.len() as u32,
             env: scene.environment,
             flags: (if opts.use_bvh {
@@ -434,7 +434,7 @@ impl PathTracer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
-                    resource: spheres.as_entire_binding(),
+                    resource: aux.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,

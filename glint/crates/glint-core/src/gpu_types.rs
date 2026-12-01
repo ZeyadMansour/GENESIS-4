@@ -173,24 +173,6 @@ impl From<&crate::scene::Triangle> for GpuTriangle {
     }
 }
 
-/// Sphere. WGSL twin: `GpuSphere`. 32 bytes.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct GpuSphere {
-    /// Centre.
-    pub center: [f32; 3],
-    /// Radius.
-    pub radius: f32,
-    /// Material index.
-    pub material: u32,
-    /// Padding.
-    pub _p0: u32,
-    /// Padding.
-    pub _p1: u32,
-    /// Padding.
-    pub _p2: u32,
-}
-
 /// Principled material. WGSL twin: `GpuMaterial`. 48 bytes.
 ///
 /// Offsets: albedo 0, metallic 12, emission 16, roughness 28, specular 32.
@@ -265,7 +247,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<PathParams>(), 80);
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
-        assert_eq!(std::mem::size_of::<GpuSphere>(), 32);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
         assert_eq!(std::mem::size_of::<VertexAttr>(), 32);
         assert_eq!(std::mem::size_of::<GpuEmitter>(), 16);

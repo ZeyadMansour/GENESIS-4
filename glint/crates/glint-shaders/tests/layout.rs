@@ -98,18 +98,6 @@ fn shared_structs() -> Vec<Shared> {
             ],
         },
         Shared {
-            name: "GpuSphere",
-            size: size_of::<GpuSphere>(),
-            offsets: vec![
-                offset_of!(GpuSphere, center),
-                offset_of!(GpuSphere, radius),
-                offset_of!(GpuSphere, material),
-                offset_of!(GpuSphere, _p0),
-                offset_of!(GpuSphere, _p1),
-                offset_of!(GpuSphere, _p2),
-            ],
-        },
-        Shared {
             name: "GpuMaterial",
             size: size_of::<GpuMaterial>(),
             offsets: vec![

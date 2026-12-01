@@ -216,6 +216,85 @@ impl Builder<'_> {
     }
 }
 
+/// Top-level BVH over instance bounds (median split on the longest centroid
+/// axis). Leaves hold one instance: `count = 1` and `left_first` is the instance
+/// index (not offset). Interior children are adjacent, as in the BLAS layout.
+/// Indices are relative to the returned array.
+pub fn build_tlas(bounds: &[Aabb]) -> Vec<GpuBvhNode> {
+    if bounds.is_empty() {
+        return Vec::new();
+    }
+    let centroids: Vec<Vec3> = bounds
+        .iter()
+        .map(|b| scale(add(b.min, b.max), 0.5))
+        .collect();
+    let mut order: Vec<u32> = (0..bounds.len() as u32).collect();
+    let mut nodes = vec![GpuBvhNode::default()];
+    tlas_subdivide(
+        &mut nodes,
+        &mut order,
+        bounds,
+        &centroids,
+        0,
+        0,
+        bounds.len(),
+    );
+    nodes
+}
+
+fn tlas_subdivide(
+    nodes: &mut Vec<GpuBvhNode>,
+    order: &mut [u32],
+    bounds: &[Aabb],
+    centroids: &[Vec3],
+    node: usize,
+    first: usize,
+    count: usize,
+) {
+    let bb = order[first..first + count]
+        .iter()
+        .fold(Aabb::EMPTY, |a, &i| a.union(bounds[i as usize]));
+    nodes[node].bmin = bb.min;
+    nodes[node].bmax = bb.max;
+    if count == 1 {
+        nodes[node].left_first = order[first];
+        nodes[node].count = 1;
+        return;
+    }
+    let cb = order[first..first + count]
+        .iter()
+        .fold(Aabb::EMPTY, |a, &i| {
+            let c = centroids[i as usize];
+            a.union(Aabb { min: c, max: c })
+        });
+    let e = sub(cb.max, cb.min);
+    let axis = if e[0] >= e[1] && e[0] >= e[2] {
+        0
+    } else if e[1] >= e[2] {
+        1
+    } else {
+        2
+    };
+    order[first..first + count]
+        .sort_by(|&a, &b| centroids[a as usize][axis].total_cmp(&centroids[b as usize][axis]));
+    let half = count / 2;
+    let left = nodes.len();
+    nodes.push(GpuBvhNode::default());
+    nodes.push(GpuBvhNode::default());
+    nodes[node].left_first = left as u32;
+    nodes[node].count = 0;
+    tlas_subdivide(nodes, order, bounds, centroids, left, first, half);
+    tlas_subdivide(
+        nodes,
+        order,
+        bounds,
+        centroids,
+        left + 1,
+        first + half,
+        count - half,
+    );
+}
+
 /// SAH cost of a built tree (lower is better); used for benchmarking builders.
 pub fn sah_cost(nodes: &[GpuBvhNode]) -> f32 {
     if nodes.is_empty() {
@@ -350,6 +429,45 @@ mod tests {
             "cost {}",
             sah_cost(&nodes)
         );
+    }
+
+    #[test]
+    fn tlas_leaves_cover_every_instance_once() {
+        let boxes: Vec<Aabb> = (0..500)
+            .map(|i| {
+                let c = [i as f32 * 0.7 - 100.0, (i % 13) as f32, (i % 7) as f32];
+                Aabb {
+                    min: sub(c, [0.5; 3]),
+                    max: add(c, [0.5; 3]),
+                }
+            })
+            .collect();
+        let nodes = build_tlas(&boxes);
+        let mut seen = vec![0u32; boxes.len()];
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            let n = nodes[i];
+            let nb = Aabb {
+                min: n.bmin,
+                max: n.bmax,
+            };
+            if n.count > 0 {
+                seen[n.left_first as usize] += 1;
+                assert!(nb.contains(&boxes[n.left_first as usize], 1e-5));
+            } else {
+                for c in [n.left_first as usize, n.left_first as usize + 1] {
+                    assert!(nb.contains(
+                        &Aabb {
+                            min: nodes[c].bmin,
+                            max: nodes[c].bmax
+                        },
+                        1e-5
+                    ));
+                    stack.push(c);
+                }
+            }
+        }
+        assert!(seen.iter().all(|&c| c == 1));
     }
 
     #[test]
