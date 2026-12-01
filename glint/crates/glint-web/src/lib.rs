@@ -42,6 +42,7 @@ mod web {
             canvas: web_sys::HtmlCanvasElement,
             seed: u32,
             brute_force: bool,
+            preview: bool,
         ) -> Result<GlintWeb, JsError> {
             use glint_gpu::wgpu;
             let (width, height) = (canvas.width().max(1), canvas.height().max(1));
@@ -82,11 +83,17 @@ mod web {
                 height,
                 seed,
             };
+            // Preview: two bounces (see PathTracerOptions::preview); final: full quality.
+            let base = if preview {
+                PathTracerOptions::preview()
+            } else {
+                PathTracerOptions::default()
+            };
             let opts = PathTracerOptions {
                 present_format: Some(format),
                 present_aces: true,
                 use_bvh: !brute_force,
-                ..Default::default()
+                ..base
             };
             let renderer = PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts)
                 .await

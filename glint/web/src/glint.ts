@@ -16,6 +16,8 @@ export interface GlintOptions {
   seed?: number;
   /** Debug: intersect every triangle instead of traversing the BVH. */
   bruteForce?: boolean;
+  /** Two-bounce preview (faster, noisier, not the reference image). Default false. */
+  preview?: boolean;
   /** Per-frame GPU budget in milliseconds for progressive sampling. */
   frameBudgetMs?: number;
   /** Called after each presented frame. */
@@ -68,7 +70,7 @@ export class Glint {
     if (!('gpu' in navigator)) throw new WebGpuUnavailableError();
     wasmReady ??= init();
     await wasmReady;
-    const engine = await GlintWeb.create(canvas, opts.seed ?? DEFAULT_SEED, opts.bruteForce ?? false);
+    const engine = await GlintWeb.create(canvas, opts.seed ?? DEFAULT_SEED, opts.bruteForce ?? false, opts.preview ?? false);
     return new Glint(canvas, engine, opts);
   }
 
@@ -175,7 +177,12 @@ export class Glint {
     this.stop();
     try {
       this.engine.free();
-      this.engine = await GlintWeb.create(this.canvas, this.opts.seed ?? DEFAULT_SEED, this.opts.bruteForce ?? false);
+      this.engine = await GlintWeb.create(
+        this.canvas,
+        this.opts.seed ?? DEFAULT_SEED,
+        this.opts.bruteForce ?? false,
+        this.opts.preview ?? false,
+      );
       this.opts.onRecovered?.();
       this.start();
     } catch (e) {
