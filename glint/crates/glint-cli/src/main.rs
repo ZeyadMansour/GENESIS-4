@@ -194,6 +194,16 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     m.specular = 0.0;
                 }
             }
+            if let Some(v) = args.opt("--flat-albedo") {
+                // Constant albedo, textures removed: isolates transport from texture shading.
+                let a: f32 = v
+                    .parse()
+                    .map_err(|_| "--flat-albedo expects a number".to_string())?;
+                for m in scene.materials.iter_mut() {
+                    m.albedo = [a; 3];
+                    m.base_tex = None;
+                }
+            }
             apply_cam_override(args, &mut scene.camera)?;
             if let Some(path) = args.opt("--hdri") {
                 scene.envmap = Some(glint_io::hdr::read_hdr(path).map_err(|e| e.to_string())?);
@@ -300,6 +310,15 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     m.metallic = 0.0;
                     m.roughness = 1.0;
                     m.specular = 0.0;
+                }
+            }
+            if let Some(v) = args.opt("--flat-albedo") {
+                let a: f32 = v
+                    .parse()
+                    .map_err(|_| "--flat-albedo expects a number".to_string())?;
+                for m in g.scene.materials.iter_mut() {
+                    m.albedo = [a; 3];
+                    m.base_tex = None;
                 }
             }
             let (w, h) = (args.get("--width", 256u32)?, args.get("--height", 256u32)?);
