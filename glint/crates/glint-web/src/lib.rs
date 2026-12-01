@@ -77,8 +77,74 @@ mod web {
         glint_io::gltf::load_from_memory(json, &resources).map_err(js_err)
     }
 
+    /// A parsed glTF scene, loaded once and shared by every engine created from
+    /// it, so repeated runs do not reload the scene into wasm memory.
+    #[wasm_bindgen]
+    pub struct GlintScene {
+        scene: std::rc::Rc<Scene>,
+    }
+
+    #[wasm_bindgen]
+    impl GlintScene {
+        /// Another handle to the same scene. wasm-bindgen moves a handle into
+        /// `createScene`, so pass `cloneHandle()` and keep the original.
+        #[wasm_bindgen(js_name = cloneHandle)]
+        pub fn clone_handle(&self) -> GlintScene {
+            GlintScene {
+                scene: self.scene.clone(),
+            }
+        }
+    }
+
+    /// Parse glTF JSON and its resources once; layout as in `GlintWeb.createGltf`.
+    #[wasm_bindgen(js_name = loadGltf)]
+    pub fn load_gltf_scene(
+        json: Vec<u8>,
+        names: Vec<String>,
+        lengths: Vec<u32>,
+        data: Vec<u8>,
+    ) -> Result<GlintScene, JsError> {
+        let mut g = load_gltf(&json, names, lengths, data)?;
+        g.frame(0.0, 0.5);
+        Ok(GlintScene {
+            scene: std::rc::Rc::new(g.scene),
+        })
+    }
+
+    /// Options for `mode` (0 full, 1 preview, 2 ray-traced) and tile (0 = browser default).
+    fn mode_options(mode: u32, tile: u32) -> Result<PathTracerOptions, JsError> {
+        let base = match mode {
+            0 => PathTracerOptions::default(),
+            1 => PathTracerOptions::preview(),
+            2 => PathTracerOptions::ray_traced(),
+            _ => {
+                return Err(JsError::new(
+                    "mode must be 0 (full), 1 (preview) or 2 (ray-traced)",
+                ));
+            }
+        };
+        Ok(PathTracerOptions {
+            tile_size: if tile == 0 { BROWSER_TILE_PX } else { tile },
+            ..base
+        })
+    }
+
     #[wasm_bindgen]
     impl GlintWeb {
+        /// Create an engine on a scene from `loadGltf`. Pass `scene.cloneHandle()`
+        /// so the original handle stays valid for the next run.
+        #[wasm_bindgen(js_name = createScene)]
+        pub async fn create_scene(
+            canvas: web_sys::HtmlCanvasElement,
+            mode: u32,
+            tile: u32,
+            scene: GlintScene,
+        ) -> Result<GlintWeb, JsError> {
+            let base = mode_options(mode, tile)?;
+            let shared = scene.scene.clone();
+            Self::with_scene(canvas, &shared, 1, false, base).await
+        }
+
         /// Create the engine on `canvas`. Rejects with a readable message if
         /// WebGPU is unavailable or device creation fails.
         pub async fn create(
@@ -87,9 +153,10 @@ mod web {
             brute_force: bool,
             preview: bool,
         ) -> Result<GlintWeb, JsError> {
+            let cornell = Scene::cornell_box();
             Self::with_scene(
                 canvas,
-                Scene::cornell_box(),
+                &cornell,
                 seed,
                 brute_force,
                 preview_options(preview),
@@ -112,7 +179,7 @@ mod web {
         ) -> Result<GlintWeb, JsError> {
             let mut g = load_gltf(&json, names, lengths, data)?;
             g.frame(0.0, 0.5);
-            Self::with_scene(canvas, g.scene, 1, false, preview_options(preview)).await
+            Self::with_scene(canvas, &g.scene, 1, false, preview_options(preview)).await
         }
 
         /// Like `createGltf`, with an explicit mode and tile size. `mode`: 0 full,
@@ -144,12 +211,12 @@ mod web {
             };
             let mut g = load_gltf(&json, names, lengths, data)?;
             g.frame(0.0, 0.5);
-            Self::with_scene(canvas, g.scene, 1, false, base).await
+            Self::with_scene(canvas, &g.scene, 1, false, base).await
         }
 
         async fn with_scene(
             canvas: web_sys::HtmlCanvasElement,
-            scene: Scene,
+            scene: &Scene,
             seed: u32,
             brute_force: bool,
             base: PathTracerOptions,
@@ -199,7 +266,7 @@ mod web {
                 use_bvh: !brute_force,
                 ..base
             };
-            let renderer = PathTracer::new(&ctx, &scene, settings, opts)
+            let renderer = PathTracer::new(&ctx, scene, settings, opts)
                 .await
                 .map_err(js_err)?;
             Ok(GlintWeb {
