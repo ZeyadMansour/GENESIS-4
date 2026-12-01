@@ -71,7 +71,7 @@ pub struct CameraUniforms {
 }
 
 /// Path tracer parameters for one tile dispatch. WGSL twin: `PathParams`.
-/// 64 bytes; bound with a dynamic offset (one slot per tile).
+/// 80 bytes; bound with a dynamic offset (one slot per tile).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct PathParams {
@@ -101,13 +101,23 @@ pub struct PathParams {
     pub tri_count: u32,
     /// Constant environment radiance.
     pub env: [f32; 3],
-    /// Bit flags, see [`PathParams::FLAG_USE_BVH`].
+    /// Bit flags, see [`PathParams::FLAG_USE_BVH`] and [`PathParams::FLAG_NEE`].
     pub flags: u32,
+    /// Number of emissive triangles in the emitter list.
+    pub emitter_count: u32,
+    /// Total area of all emissive triangles (scene units squared).
+    pub light_area: f32,
+    /// Padding.
+    pub _p0: u32,
+    /// Padding.
+    pub _p1: u32,
 }
 
 impl PathParams {
     /// Traverse the BVH (otherwise brute-force over all triangles).
     pub const FLAG_USE_BVH: u32 = 1;
+    /// Next-event estimation with area lights, combined with BSDF sampling by MIS.
+    pub const FLAG_NEE: u32 = 2;
 }
 
 /// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.
@@ -177,18 +187,43 @@ pub struct GpuSphere {
     pub _p2: u32,
 }
 
-/// Diffuse + emissive material. WGSL twin: `GpuMaterial`. 32 bytes.
+/// Principled material. WGSL twin: `GpuMaterial`. 48 bytes.
+///
+/// Offsets: albedo 0, metallic 12, emission 16, roughness 28, specular 32.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuMaterial {
-    /// Diffuse albedo.
+    /// Base colour (diffuse albedo for dielectrics, F0 for metals).
     pub albedo: [f32; 3],
-    /// Padding.
-    pub _p0: u32,
+    /// 0 = dielectric, 1 = conductor.
+    pub metallic: f32,
     /// Emitted radiance.
     pub emission: [f32; 3],
+    /// GGX roughness in `[0, 1]`; alpha = roughness².
+    pub roughness: f32,
+    /// Dielectric specular strength (Disney); 0.5 ⇒ F0 = 0.04.
+    pub specular: f32,
+    /// Padding.
+    pub _p0: u32,
     /// Padding.
     pub _p1: u32,
+    /// Padding.
+    pub _p2: u32,
+}
+
+/// Entry of the emissive-triangle list used for next-event estimation.
+/// WGSL twin: `GpuEmitter`. 16 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct GpuEmitter {
+    /// Index into the triangle buffer.
+    pub tri: u32,
+    /// Triangle area.
+    pub area: f32,
+    /// Cumulative area up to and including this emitter (for area-proportional selection).
+    pub cdf: f32,
+    /// Padding.
+    pub _p0: u32,
 }
 
 #[cfg(test)]
@@ -200,10 +235,11 @@ mod tests {
         assert_eq!(std::mem::size_of::<FrameUniforms>(), 16);
         assert_eq!(std::mem::align_of::<FrameUniforms>(), 4);
         assert_eq!(std::mem::size_of::<CameraUniforms>(), 64);
-        assert_eq!(std::mem::size_of::<PathParams>(), 64);
+        assert_eq!(std::mem::size_of::<PathParams>(), 80);
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuSphere>(), 32);
-        assert_eq!(std::mem::size_of::<GpuMaterial>(), 32);
+        assert_eq!(std::mem::size_of::<GpuMaterial>(), 48);
+        assert_eq!(std::mem::size_of::<GpuEmitter>(), 16);
     }
 }

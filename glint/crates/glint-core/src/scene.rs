@@ -5,7 +5,7 @@
 
 use crate::{
     bvh,
-    gpu_types::{CameraUniforms, GpuBvhNode, GpuMaterial, GpuSphere, GpuTriangle},
+    gpu_types::{CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuSphere, GpuTriangle},
     math::*,
 };
 
@@ -16,10 +16,29 @@ use crate::{
 /// outward. Surfaces scatter on both sides.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Material {
-    /// Diffuse albedo in `[0, 1]` per RGB channel.
+    /// Base colour in `[0, 1]` per RGB channel (diffuse albedo, or F0 for metals).
     pub albedo: Vec3,
     /// Emitted radiance per RGB channel.
     pub emission: Vec3,
+    /// 0 = dielectric, 1 = conductor.
+    pub metallic: f32,
+    /// GGX roughness in `[0, 1]`.
+    pub roughness: f32,
+    /// Dielectric specular strength (0 = pure Lambertian, the M1 model).
+    pub specular: f32,
+}
+
+impl Material {
+    /// Pure Lambertian material (the M1 model).
+    pub fn diffuse(albedo: Vec3, emission: Vec3) -> Self {
+        Self {
+            albedo,
+            emission,
+            metallic: 0.0,
+            roughness: 0.5,
+            specular: 0.0,
+        }
+    }
 }
 
 /// A triangle referencing a [`Material`] by index.
@@ -94,6 +113,10 @@ pub struct Scene {
 pub struct GpuScene {
     /// BVH nodes (empty if there are no triangles).
     pub nodes: Vec<GpuBvhNode>,
+    /// Emissive triangles (indices into `triangles`), for next-event estimation.
+    pub emitters: Vec<GpuEmitter>,
+    /// Sum of emitter areas.
+    pub light_area: f32,
     /// Triangles in BVH leaf order.
     pub triangles: Vec<GpuTriangle>,
     /// Spheres.
@@ -116,7 +139,25 @@ impl Scene {
 
     /// Add a material, returning its index.
     pub fn add_material(&mut self, albedo: Vec3, emission: Vec3) -> u32 {
-        self.materials.push(Material { albedo, emission });
+        self.materials.push(Material::diffuse(albedo, emission));
+        (self.materials.len() - 1) as u32
+    }
+
+    /// Add a principled material (GGX conductor/dielectric), returning its index.
+    pub fn add_principled(
+        &mut self,
+        albedo: Vec3,
+        metallic: f32,
+        roughness: f32,
+        specular: f32,
+    ) -> u32 {
+        self.materials.push(Material {
+            albedo,
+            emission: [0.0; 3],
+            metallic,
+            roughness,
+            specular,
+        });
         (self.materials.len() - 1) as u32
     }
 
@@ -361,9 +402,32 @@ impl Scene {
     pub fn to_gpu(&self) -> GpuScene {
         let mut tris = self.triangles.clone();
         let nodes = bvh::build(&mut tris);
+        let triangles: Vec<GpuTriangle> = tris.iter().map(GpuTriangle::from).collect();
+        // Emitters are collected after the BVH reorder, so indices match the GPU buffer.
+        let mut emitters = Vec::new();
+        let mut cdf = 0.0f32;
+        for (i, t) in triangles.iter().enumerate() {
+            if self.materials[t.material as usize]
+                .emission
+                .iter()
+                .any(|&e| e > 0.0)
+            {
+                let (e1, e2) = (t.e1, t.e2);
+                let area = 0.5 * length(cross(e1, e2));
+                cdf += area;
+                emitters.push(GpuEmitter {
+                    tri: i as u32,
+                    area,
+                    cdf,
+                    _p0: 0,
+                });
+            }
+        }
         GpuScene {
             nodes,
-            triangles: tris.iter().map(GpuTriangle::from).collect(),
+            emitters,
+            light_area: cdf,
+            triangles,
             spheres: self
                 .spheres
                 .iter()
@@ -381,9 +445,13 @@ impl Scene {
                 .iter()
                 .map(|m| GpuMaterial {
                     albedo: m.albedo,
-                    _p0: 0,
+                    metallic: m.metallic,
                     emission: m.emission,
+                    roughness: m.roughness,
+                    specular: m.specular,
+                    _p0: 0,
                     _p1: 0,
+                    _p2: 0,
                 })
                 .collect(),
         }
