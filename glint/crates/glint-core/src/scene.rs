@@ -1,0 +1,485 @@
+//! CPU scene description: triangles, spheres, diffuse/emissive materials,
+//! a pinhole camera and a constant environment. Builders for the validation
+//! scenes (Cornell box, white-furnace scenes) live here so the GPU renderer,
+//! CPU reference code and the Mitsuba exporter all consume identical data.
+
+use crate::{
+    bvh,
+    gpu_types::{CameraUniforms, GpuBvhNode, GpuMaterial, GpuSphere, GpuTriangle},
+    math::*,
+};
+
+/// Lambertian reflectance plus optional one-sided emission.
+///
+/// Emission is radiance (W·sr⁻¹·m⁻²) leaving the *front* side (the side the
+/// triangle's geometric normal `cross(v1-v0, v2-v0)` points to); spheres emit
+/// outward. Surfaces scatter on both sides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Material {
+    /// Diffuse albedo in `[0, 1]` per RGB channel.
+    pub albedo: Vec3,
+    /// Emitted radiance per RGB channel.
+    pub emission: Vec3,
+}
+
+/// A triangle referencing a [`Material`] by index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Triangle {
+    /// Vertices.
+    pub v: [Vec3; 3],
+    /// Index into [`Scene::materials`].
+    pub material: u32,
+}
+
+/// A sphere referencing a [`Material`] by index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sphere {
+    /// Centre.
+    pub center: Vec3,
+    /// Radius.
+    pub radius: f32,
+    /// Index into [`Scene::materials`].
+    pub material: u32,
+}
+
+/// Pinhole camera.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    /// Eye position.
+    pub origin: Vec3,
+    /// Point looked at.
+    pub target: Vec3,
+    /// Approximate up direction.
+    pub up: Vec3,
+    /// Vertical field of view in degrees.
+    pub vfov_deg: f32,
+}
+
+impl Camera {
+    /// GPU uniforms for an image of the given aspect ratio (width / height).
+    pub fn uniforms(&self, aspect: f32) -> CameraUniforms {
+        let forward = normalize(sub(self.target, self.origin));
+        let right = normalize(cross(forward, self.up));
+        let up = cross(right, forward);
+        CameraUniforms {
+            origin: self.origin,
+            tan_half_fov: (self.vfov_deg.to_radians() * 0.5).tan(),
+            right,
+            aspect,
+            up,
+            _p0: 0,
+            forward,
+            _p1: 0,
+        }
+    }
+}
+
+/// Everything needed to render an image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scene {
+    /// Materials.
+    pub materials: Vec<Material>,
+    /// Triangles.
+    pub triangles: Vec<Triangle>,
+    /// Spheres (few; intersected brute-force, outside the BVH).
+    pub spheres: Vec<Sphere>,
+    /// Camera.
+    pub camera: Camera,
+    /// Constant environment radiance seen by escaping rays.
+    pub environment: Vec3,
+}
+
+/// Flattened, GPU-ready scene data.
+#[derive(Debug, Clone)]
+pub struct GpuScene {
+    /// BVH nodes (empty if there are no triangles).
+    pub nodes: Vec<GpuBvhNode>,
+    /// Triangles in BVH leaf order.
+    pub triangles: Vec<GpuTriangle>,
+    /// Spheres.
+    pub spheres: Vec<GpuSphere>,
+    /// Materials.
+    pub materials: Vec<GpuMaterial>,
+}
+
+impl Scene {
+    /// Empty scene with a default camera.
+    pub fn new(camera: Camera) -> Self {
+        Self {
+            materials: Vec::new(),
+            triangles: Vec::new(),
+            spheres: Vec::new(),
+            camera,
+            environment: [0.0; 3],
+        }
+    }
+
+    /// Add a material, returning its index.
+    pub fn add_material(&mut self, albedo: Vec3, emission: Vec3) -> u32 {
+        self.materials.push(Material { albedo, emission });
+        (self.materials.len() - 1) as u32
+    }
+
+    /// Add a quad `a,b,c,d` (as triangles `abc`, `acd`). Its front side is the
+    /// side `cross(b-a, c-a)` points to.
+    pub fn add_quad(&mut self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, material: u32) {
+        self.triangles.push(Triangle {
+            v: [a, b, c],
+            material,
+        });
+        self.triangles.push(Triangle {
+            v: [a, c, d],
+            material,
+        });
+    }
+
+    /// Like [`Scene::add_quad`], but flips the winding if needed so the front
+    /// side faces `towards`.
+    pub fn add_quad_facing(&mut self, q: [Vec3; 4], towards: Vec3, material: u32) {
+        let n = cross(sub(q[1], q[0]), sub(q[2], q[0]));
+        if dot(n, sub(towards, q[0])) >= 0.0 {
+            self.add_quad(q[0], q[1], q[2], q[3], material);
+        } else {
+            self.add_quad(q[0], q[3], q[2], q[1], material);
+        }
+    }
+
+    /// Add an axis-aligned box of half extents `half` centred at `center`,
+    /// rotated by `yaw_deg` about the vertical axis through its centre.
+    pub fn add_box(&mut self, center: Vec3, half: Vec3, yaw_deg: f32, material: u32) {
+        let (s, c) = yaw_deg.to_radians().sin_cos();
+        let corner = |sx: f32, sy: f32, sz: f32| -> Vec3 {
+            let (x, y, z) = (sx * half[0], sy * half[1], sz * half[2]);
+            [
+                center[0] + c * x + s * z,
+                center[1] + y,
+                center[2] - s * x + c * z,
+            ]
+        };
+        let p = |i: usize| {
+            corner(
+                (i & 1) as f32 * 2.0 - 1.0,
+                ((i >> 1) & 1) as f32 * 2.0 - 1.0,
+                ((i >> 2) & 1) as f32 * 2.0 - 1.0,
+            )
+        };
+        for [a, b, cc, d] in [
+            [0, 1, 3, 2],
+            [4, 6, 7, 5],
+            [0, 2, 6, 4],
+            [1, 5, 7, 3],
+            [0, 4, 5, 1],
+            [2, 3, 7, 6],
+        ] {
+            self.add_quad(p(a), p(b), p(cc), p(d), material);
+        }
+    }
+
+    /// Add a sphere.
+    pub fn add_sphere(&mut self, center: Vec3, radius: f32, material: u32) {
+        self.spheres.push(Sphere {
+            center,
+            radius,
+            material,
+        });
+    }
+
+    /// Classic Cornell box, room `x∈[-1,1], y∈[0,2], z∈[-1,1]`, open towards
+    /// +z where the camera sits, with a tall box and a sphere. The light
+    /// quad's albedo is zero so it only emits (identical in every renderer).
+    pub fn cornell_box() -> Self {
+        let mut s = Scene::new(Camera {
+            origin: [0.0, 1.0, 3.9],
+            target: [0.0, 1.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 40.0,
+        });
+        let white = s.add_material([0.73, 0.73, 0.73], [0.0; 3]);
+        let red = s.add_material([0.63, 0.065, 0.05], [0.0; 3]);
+        let green = s.add_material([0.14, 0.45, 0.091], [0.0; 3]);
+        let light = s.add_material([0.0; 3], [14.0, 12.0, 8.0]);
+        let (x0, x1, y0, y1, z0, z1) = (-1.0, 1.0, 0.0, 2.0, -1.0, 1.0);
+        s.add_quad(
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x1, y0, z1],
+            [x0, y0, z1],
+            white,
+        ); // floor
+        s.add_quad(
+            [x0, y1, z0],
+            [x0, y1, z1],
+            [x1, y1, z1],
+            [x1, y1, z0],
+            white,
+        ); // ceiling
+        s.add_quad(
+            [x0, y0, z0],
+            [x0, y1, z0],
+            [x1, y1, z0],
+            [x1, y0, z0],
+            white,
+        ); // back
+        s.add_quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], red); // left
+        s.add_quad(
+            [x1, y0, z0],
+            [x1, y1, z0],
+            [x1, y1, z1],
+            [x1, y0, z1],
+            green,
+        ); // right
+        let (l, h) = (0.35, y1 - 0.001);
+        s.add_quad([-l, h, -l], [l, h, -l], [l, h, l], [-l, h, l], light); // light, faces -y
+        s.add_box([-0.4, 0.6, -0.35], [0.3, 0.6, 0.3], 20.0, white);
+        s.add_sphere([0.5, 0.4, 0.3], 0.4, white);
+        s
+    }
+
+    /// White-furnace scene: albedo-`albedo` sphere (radius 1) under a uniform
+    /// environment of radiance 1. Convex, so the expected image is exactly
+    /// `albedo` on the sphere and 1 on the background.
+    pub fn furnace_sphere(albedo: f32) -> Self {
+        let mut s = Scene::new(Camera {
+            origin: [0.0, 0.0, 4.0],
+            target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 30.0,
+        });
+        let m = s.add_material([albedo; 3], [0.0; 3]);
+        s.add_sphere([0.0; 3], 1.0, m);
+        s.environment = [1.0; 3];
+        s
+    }
+
+    /// Interreflection furnace: camera inside a closed cube (half edge 2) of
+    /// albedo ρ whose inner faces emit `1 - ρ`. For any closed enclosure with
+    /// uniform emission `e` and Lambertian albedo ρ the rendering equation gives
+    /// `L = e / (1 - ρ)` everywhere, so every pixel must converge to 1.
+    pub fn furnace_enclosure(albedo: f32) -> Self {
+        let mut s = Scene::new(Camera {
+            origin: [0.0; 3],
+            target: [0.0, 0.0, -1.0],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 60.0,
+        });
+        let m = s.add_material([albedo; 3], [1.0 - albedo; 3]);
+        let h = 2.0;
+        let c = |sx: f32, sy: f32, sz: f32| [sx * h, sy * h, sz * h];
+        let faces = [
+            [
+                c(-1., -1., -1.),
+                c(1., -1., -1.),
+                c(1., -1., 1.),
+                c(-1., -1., 1.),
+            ],
+            [
+                c(-1., 1., -1.),
+                c(1., 1., -1.),
+                c(1., 1., 1.),
+                c(-1., 1., 1.),
+            ],
+            [
+                c(-1., -1., -1.),
+                c(1., -1., -1.),
+                c(1., 1., -1.),
+                c(-1., 1., -1.),
+            ],
+            [
+                c(-1., -1., 1.),
+                c(1., -1., 1.),
+                c(1., 1., 1.),
+                c(-1., 1., 1.),
+            ],
+            [
+                c(-1., -1., -1.),
+                c(-1., 1., -1.),
+                c(-1., 1., 1.),
+                c(-1., -1., 1.),
+            ],
+            [
+                c(1., -1., -1.),
+                c(1., 1., -1.),
+                c(1., 1., 1.),
+                c(1., -1., 1.),
+            ],
+        ];
+        for q in faces {
+            s.add_quad_facing(q, [0.0; 3], m);
+        }
+        s
+    }
+
+    /// Deterministic random triangle soup (`n` small diffuse triangles inside
+    /// `[-5, 5]³`) under a unit environment. A BVH stress scene: traversal must
+    /// agree with brute force. `seed` selects the layout.
+    pub fn triangle_soup(n: usize, seed: u64) -> Self {
+        let mut rng = seed | 1;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut s = Scene::new(Camera {
+            origin: [0.0, 0.0, 14.0],
+            target: [0.0; 3],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 45.0,
+        });
+        let m = s.add_material([0.6, 0.5, 0.4], [0.0; 3]);
+        for _ in 0..n {
+            let c = [0, 1, 2].map(|_| next() * 10.0 - 5.0);
+            let v = [0, 1, 2].map(|_| add(c, [0, 1, 2].map(|_| next() * 1.2 - 0.6)));
+            s.triangles.push(Triangle { v, material: m });
+        }
+        s.environment = [1.0; 3];
+        s
+    }
+
+    /// Look up a built-in scene by name.
+    pub fn builtin(name: &str) -> Option<Self> {
+        match name {
+            "cornell" => Some(Self::cornell_box()),
+            "furnace" => Some(Self::furnace_sphere(1.0)),
+            "furnace-0.5" => Some(Self::furnace_sphere(0.5)),
+            "furnace-inside" => Some(Self::furnace_enclosure(0.5)),
+            "soup" => Some(Self::triangle_soup(3000, 1)),
+            _ => None,
+        }
+    }
+
+    /// Names accepted by [`Scene::builtin`].
+    pub const BUILTIN_NAMES: &'static [&'static str] = &[
+        "cornell",
+        "furnace",
+        "furnace-0.5",
+        "furnace-inside",
+        "soup",
+    ];
+
+    /// Build the BVH and flatten into GPU buffers.
+    pub fn to_gpu(&self) -> GpuScene {
+        let mut tris = self.triangles.clone();
+        let nodes = bvh::build(&mut tris);
+        GpuScene {
+            nodes,
+            triangles: tris.iter().map(GpuTriangle::from).collect(),
+            spheres: self
+                .spheres
+                .iter()
+                .map(|s| GpuSphere {
+                    center: s.center,
+                    radius: s.radius,
+                    material: s.material,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                })
+                .collect(),
+            materials: self
+                .materials
+                .iter()
+                .map(|m| GpuMaterial {
+                    albedo: m.albedo,
+                    _p0: 0,
+                    emission: m.emission,
+                    _p1: 0,
+                })
+                .collect(),
+        }
+    }
+
+    /// JSON description consumed by `tests/scripts/render_mitsuba.py`.
+    pub fn to_json(&self, width: u32, height: u32, max_bounces: u32) -> String {
+        let v3 = |v: Vec3| format!("[{:?},{:?},{:?}]", v[0], v[1], v[2]);
+        let mats: Vec<String> = self
+            .materials
+            .iter()
+            .map(|m| {
+                format!(
+                    "{{\"albedo\":{},\"emission\":{}}}",
+                    v3(m.albedo),
+                    v3(m.emission)
+                )
+            })
+            .collect();
+        let tris: Vec<String> = self
+            .triangles
+            .iter()
+            .map(|t| {
+                format!(
+                    "{{\"v\":[{},{},{}],\"material\":{}}}",
+                    v3(t.v[0]),
+                    v3(t.v[1]),
+                    v3(t.v[2]),
+                    t.material
+                )
+            })
+            .collect();
+        let sph: Vec<String> = self
+            .spheres
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"center\":{},\"radius\":{:?},\"material\":{}}}",
+                    v3(s.center),
+                    s.radius,
+                    s.material
+                )
+            })
+            .collect();
+        format!(
+            "{{\"width\":{width},\"height\":{height},\"max_bounces\":{max_bounces},\
+\"camera\":{{\"origin\":{},\"target\":{},\"up\":{},\"vfov_deg\":{:?}}},\
+\"environment\":{},\"materials\":[{}],\"triangles\":[{}],\"spheres\":[{}]}}\n",
+            v3(self.camera.origin),
+            v3(self.camera.target),
+            v3(self.camera.up),
+            self.camera.vfov_deg,
+            v3(self.environment),
+            mats.join(","),
+            tris.join(","),
+            sph.join(",")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_faces_down() {
+        let s = Scene::cornell_box();
+        let light = s.triangles.iter().find(|t| t.material == 3).unwrap();
+        let n = cross(sub(light.v[1], light.v[0]), sub(light.v[2], light.v[0]));
+        assert!(n[1] < 0.0, "emitter must face -y, got {n:?}");
+    }
+
+    #[test]
+    fn camera_basis_is_orthonormal_and_right_handed() {
+        let u = Scene::cornell_box().camera.uniforms(1.0);
+        assert!(dot(u.right, u.up).abs() < 1e-6);
+        assert!(dot(u.right, u.forward).abs() < 1e-6);
+        // Looking down -z with +y up, +x is to the right of the image.
+        assert!(u.right[0] > 0.99);
+        assert!(u.up[1] > 0.99);
+    }
+
+    #[test]
+    fn enclosure_faces_point_inward() {
+        let s = Scene::furnace_enclosure(0.5);
+        assert_eq!(s.triangles.len(), 12);
+        for t in &s.triangles {
+            let n = cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0]));
+            assert!(dot(n, sub([0.0; 3], t.v[0])) > 0.0);
+        }
+    }
+
+    #[test]
+    fn builtins_exist() {
+        for n in Scene::BUILTIN_NAMES {
+            assert!(Scene::builtin(n).is_some());
+        }
+    }
+}

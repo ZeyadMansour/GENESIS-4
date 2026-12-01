@@ -9,9 +9,18 @@
 //! tests in `glint-shaders` (which reflect the WGSL with `naga`), so CPU and GPU
 //! can never silently drift apart.
 
+pub mod bvh;
 pub mod gpu_types;
 pub mod hash;
+pub mod intersect;
+pub mod math;
+pub mod metrics;
+pub mod scene;
 pub mod settings;
 
-pub use gpu_types::{FrameUniforms, HashParams};
+pub use gpu_types::{
+    CameraUniforms, FrameUniforms, GpuBvhNode, GpuMaterial, GpuSphere, GpuTriangle, HashParams,
+    PathParams,
+};
+pub use scene::{Camera, GpuScene, Material, Scene, Sphere, Triangle};
 pub use settings::RenderSettings;

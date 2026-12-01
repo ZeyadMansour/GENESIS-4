@@ -12,6 +12,17 @@ pub const DEFAULT_SEED: u32 = 0x6C69_6E74; // "lint"
 pub const IMAGE_WORKGROUP_SIZE: u32 = 8;
 /// Compute workgroup size for 1D kernels (guaranteed-safe on every adapter).
 pub const LINEAR_WORKGROUP_SIZE: u32 = 64;
+/// Default maximum scattering events per path. 32 bounces of any albedo
+/// below 1 leave a truncation bias far below Monte Carlo noise.
+pub const DEFAULT_MAX_BOUNCES: u32 = 32;
+/// Russian roulette starts at this bounce index (unbiased termination, brief §5.5).
+pub const DEFAULT_RR_START_BOUNCE: u32 = 3;
+/// Default tile edge in pixels for tiled dispatch (watchdog safety, brief §6).
+pub const DEFAULT_TILE_SIZE_PX: u32 = 128;
+/// Ray origins are offset along the surface normal by this distance (scene units).
+pub const RAY_EPSILON: f32 = 1e-4;
+/// Minimum accepted hit distance (scene units).
+pub const T_MIN: f32 = 1e-5;
 /// Upper bound on workgroups per dispatch dimension. WebGPU guarantees 65535;
 /// we stay well under it so a single dispatch can never become a watchdog
 /// (TDR) hazard. Larger work is split into multiple dispatches.
