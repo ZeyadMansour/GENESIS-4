@@ -99,3 +99,16 @@ nodes: 16-bit box fractions of the tree frame, one extra quantization step of ma
 (so f32 decode rounding cannot shrink a box). Traversal fetches half the bytes per node. Tests:
 core quantized-vs-brute ray test, shader layout, and the 30 GPU validation tests all pass on
 llvmpipe. Device timings: pending (iPhone Sponza `Full` and `Rays` runs on the republished pages).
+
+### Quantized BVH nodes (16 bytes): measured on iPhone, reverted
+
+Device (Safari 27, Apple GPU, Sponza, same configuration as the 512 px-tile rows above):
+
+| Config | Before (32-byte nodes) | Quantized (16-byte nodes) |
+|---|---|---|
+| Full, ms/sample | 2.06 | 2.22 |
+| Ray-traced, ms/sample | 1.75 | 1.88 |
+| Rays, M rays/s (512×340, 32 spp) | 100.5 | 100.5 (97.1–102.9 range) |
+
+Halving the bytes per node did not raise ray throughput, and frame-space decoding made the
+frame slower. Node bandwidth is not the limit on this GPU. Reverted to the 32-byte layout.
