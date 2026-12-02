@@ -74,3 +74,11 @@ passed every GPU test. On the iPhone, full-quality Sponza 512×340 took 3.31 ms 
 against 2.06 ms for the binary BVH: about 60% slower. Larger nodes cost more memory bandwidth
 than the saved traversal steps. The traversal was reverted (commit 5f63ce8); a more compact
 wide layout would be the next thing to try.
+
+### Compact 4-wide BVH: tried, reverted
+
+A compact layout (64-byte nodes, child boxes quantised to bytes inside the node box, rounded
+outward) passed every GPU test. On the iPhone, full-quality Sponza 512×340 took 5.03 ms per
+sample, against 2.06 ms for the binary BVH: about 2.4× slower. Both wide attempts lost on this
+device, so the traversal stays binary. The likely cause is extra decoding work per node
+visited, outweighing the saved traversal steps. Reverted in the commit after 3085e97.
