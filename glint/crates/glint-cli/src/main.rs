@@ -143,6 +143,8 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
     let noisy_spp: u32 = args.get("--noisy-spp", 16)?;
     let ref_spp: u32 = args.get("--ref-spp", 512)?;
     let source = args.opt("--scene").unwrap_or("random").to_owned();
+    // Guides traced through smooth glass (the M5 glass-aware guides). Off by default.
+    let glass_guides = args.has("--glass-guides");
     let ctx = context().await.map_err(|e| e.to_string())?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out).map_err(|e| e.to_string())?);
     file.write_all(b"GLDS").map_err(|e| e.to_string())?;
@@ -164,6 +166,7 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
         };
         let opts = PathTracerOptions {
             denoise: true,
+            denoise_glass_guides: glass_guides,
             ..Default::default()
         };
         let mut noisy_pt = PathTracer::new(&ctx, &scene, noisy_settings, opts)

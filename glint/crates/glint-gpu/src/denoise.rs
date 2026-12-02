@@ -75,6 +75,8 @@ pub struct Denoiser {
     height: u32,
     aov_pipeline: wgpu::ComputePipeline,
     aov_bg: wgpu::BindGroup,
+    /// Guide configuration uniform (binding 17): `glass != 0` traces guides through glass.
+    aov_cfg: wgpu::Buffer,
     prepare: wgpu::ComputePipeline,
     atrous: wgpu::ComputePipeline,
     prepare_bg: wgpu::BindGroup,
@@ -137,6 +139,7 @@ impl Denoiser {
         height: u32,
         defines: &Defines,
         settings: DenoiseSettings,
+        glass_guides: bool,
         neural: Option<&Weights>,
     ) -> Result<Self, GpuError> {
         let size = width as u64 * height as u64 * 16;
@@ -153,7 +156,15 @@ impl Denoiser {
         let ping = storage("atrous-ping");
         let pong = storage("atrous-pong");
 
-        // AOV pass: the megakernel's scene bindings, plus the two guide outputs (6, 7).
+        // AOV pass: the megakernel's scene bindings, plus the two guide outputs (6, 7) and the
+        // guide configuration (17).
+        let aov_cfg = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("aov-cfg"),
+                contents: bytemuck::cast_slice(&[u32::from(glass_guides), 0u32, 0u32, 0u32]),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let (aov_mod, _) = kernel::compile(ctx, "kernels/aov.wgsl", defines).await?;
         let aov_bgl = ctx
             .device
@@ -180,6 +191,7 @@ impl Denoiser {
                         count: None,
                     },
                     buffer_entry(16, RO),
+                    buffer_entry(17, UNIFORM),
                 ],
             });
         let aov_layout = ctx
@@ -195,6 +207,10 @@ impl Denoiser {
             label: Some("aov-bg"),
             layout: &aov_bgl,
             entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: aov_cfg.as_entire_binding(),
+                },
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: aov_params.as_entire_binding(),
@@ -363,6 +379,7 @@ impl Denoiser {
             nn,
             aov_pipeline,
             aov_bg,
+            aov_cfg,
             prepare,
             atrous,
             prepare_bg,
@@ -523,6 +540,16 @@ impl Denoiser {
         let bytes = readback::read_buffer(ctx, &nn.output, nn.output.size()).await?;
         let texels: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
         Ok(texels.iter().flat_map(|t| [t[0], t[1], t[2]]).collect())
+    }
+
+    /// Trace the guides through smooth glass (`true`) or stop at the first hit (`false`, the
+    /// default). Applies to the fallback and the neural denoiser alike.
+    pub fn set_glass_guides(&self, ctx: &GpuContext, on: bool) {
+        ctx.queue.write_buffer(
+            &self.aov_cfg,
+            0,
+            bytemuck::cast_slice(&[u32::from(on), 0u32, 0u32, 0u32]),
+        );
     }
 
     /// Replace the edge-stopping parameters for subsequent [`run`](Self::run) calls. Strides and

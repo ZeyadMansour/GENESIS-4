@@ -21,6 +21,11 @@ const TESTVEC: &str = concat!(
     "/tests/data/denoise_nn_testvec.bin"
 );
 
+/// `GLINT_GLASS_GUIDES=1` traces the denoiser guides through smooth glass (the v5 setting).
+fn glass_flag() -> bool {
+    std::env::var("GLINT_GLASS_GUIDES").as_deref() == Ok("1")
+}
+
 fn ctx() -> Option<GpuContext> {
     let opts = ContextOptions {
         allow_software: true,
@@ -107,6 +112,7 @@ fn neural_denoiser_improves_on_cornell_and_reports_fallback() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
+        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt =
@@ -161,6 +167,7 @@ fn neural_pipeline_on_training_distribution_scene() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
+        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
@@ -211,6 +218,7 @@ fn cpu_packed_input_isolates_gpu_io_kernels() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
+        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
@@ -266,6 +274,7 @@ fn heldout_scenes_neural_vs_fallback() {
         let opts = PathTracerOptions {
             denoise: true,
             denoise_neural: true,
+            denoise_glass_guides: glass_flag(),
             ..Default::default()
         };
         let settings = RenderSettings {
@@ -335,6 +344,7 @@ fn dump_heldout_images_for_flip() {
         let opts = PathTracerOptions {
             denoise: true,
             denoise_neural: true,
+            denoise_glass_guides: glass_flag(),
             ..Default::default()
         };
         let settings = RenderSettings {
@@ -416,6 +426,7 @@ fn unseen_prism_neural_vs_fallback() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
+        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt = pollster::block_on(PathTracer::new(
