@@ -431,7 +431,14 @@ impl Scene {
                 r.range(0.05, 0.85),
             ]
         };
+        // Scene style, per seed. Some rooms are uniformly lit enclosures (the furnace family, no
+        // ceiling panel); some are glass-heavy (the glass families). The rest are ordinary rooms.
+        let style = r.next();
+        let enclosure = style < 0.2;
+        let glassy = (0.2..0.45).contains(&style);
         // Walls: the Cornell layout, with random diffuse albedo, oriented into the room.
+        // Enclosures glow uniformly from the walls.
+        let wall_glow = if enclosure { r.range(0.3, 0.6) } else { 0.0 };
         let (x0, x1, y0, y1, z0, z1) = (-1.0f32, 1.0, 0.0, 2.0, -1.0, 1.0);
         let walls = [
             ([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]), // floor
@@ -441,26 +448,36 @@ impl Scene {
             ([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]), // right
         ];
         for (a, b, c, d) in walls {
-            let m = s.add_material(colour(&mut r), [0.0; 3]);
+            let m = s.add_material(colour(&mut r), [wall_glow; 3]);
             s.add_quad_facing([a, b, c, d], centre, m);
         }
-        // Ceiling emitter: a warm or cool panel under the ceiling.
-        let power = r.range(6.0, 16.0);
-        let tint = [r.range(0.8, 1.0), r.range(0.8, 1.0), r.range(0.8, 1.0)];
-        let light = s.add_material(
-            [0.0; 3],
-            [power * tint[0], power * tint[1], power * tint[2]],
-        );
-        let (lx, lz, ly) = (r.range(0.2, 0.5), r.range(0.2, 0.5), 1.98);
-        s.add_quad_facing(
-            [[-lx, ly, -lz], [lx, ly, -lz], [lx, ly, lz], [-lx, ly, lz]],
-            centre,
-            light,
-        );
-        // Objects resting in the room.
-        let objects = 1 + (r.next() * 4.0) as u32;
+        if !enclosure {
+            // Ceiling emitter: a warm or cool panel under the ceiling.
+            let power = r.range(6.0, 16.0);
+            let tint = [r.range(0.8, 1.0), r.range(0.8, 1.0), r.range(0.8, 1.0)];
+            let light = s.add_material(
+                [0.0; 3],
+                [power * tint[0], power * tint[1], power * tint[2]],
+            );
+            let (lx, lz, ly) = (r.range(0.2, 0.5), r.range(0.2, 0.5), 1.98);
+            s.add_quad_facing(
+                [[-lx, ly, -lz], [lx, ly, -lz], [lx, ly, lz], [-lx, ly, lz]],
+                centre,
+                light,
+            );
+        }
+        // Objects resting in the room. Glass-heavy rooms have more objects, mostly glass.
+        let objects = if glassy {
+            2 + (r.next() * 3.0) as u32
+        } else {
+            1 + (r.next() * 4.0) as u32
+        };
         for _ in 0..objects {
-            let kind = r.next();
+            let kind = if glassy && r.next() < 0.7 {
+                0.9
+            } else {
+                r.next()
+            };
             let material = if kind < 0.5 {
                 s.add_material(colour(&mut r), [0.0; 3])
             } else if kind < 0.75 {

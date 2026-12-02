@@ -311,3 +311,59 @@ fn heldout_scenes_neural_vs_fallback() {
         );
     }
 }
+
+/// Writes display-domain RGB float32 images (128x128, row-major, little-endian) for FLIP scoring:
+/// `<scene>_{reference,noisy,fallback,neural}.f32` into `GLINT_DUMP_DIR`. Ignored: renders 1024 spp.
+#[test]
+#[ignore]
+fn dump_heldout_images_for_flip() {
+    let Some(ctx) = ctx() else { return };
+    let Ok(dir) = std::env::var("GLINT_DUMP_DIR") else {
+        eprintln!("skipping: GLINT_DUMP_DIR not set");
+        return;
+    };
+    let mut scenes: Vec<(&str, Scene)> = vec![("cornell", Scene::cornell_box())];
+    for name in ["furnace-inside", "glass-edge", "glass-prism"] {
+        scenes.push((name, Scene::builtin(name).expect("builtin scene")));
+    }
+    let write = |path: String, img: &[f32]| {
+        let bytes: Vec<u8> = img.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    };
+    for (name, scene) in scenes {
+        let opts = PathTracerOptions {
+            denoise: true,
+            denoise_neural: true,
+            ..Default::default()
+        };
+        let settings = RenderSettings {
+            width: W,
+            height: W,
+            seed: 78,
+        };
+        let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
+        pt.render_samples(&ctx, 16);
+        let noisy = pollster::block_on(pt.read_image(&ctx)).unwrap();
+        let fallback = pollster::block_on(pt.denoised(&ctx)).unwrap();
+        let neural = pollster::block_on(pt.denoised_neural(&ctx)).unwrap();
+        let ref_settings = RenderSettings {
+            width: W,
+            height: W,
+            seed: 77,
+        };
+        let mut rp = pollster::block_on(PathTracer::new(
+            &ctx,
+            &scene,
+            ref_settings,
+            PathTracerOptions::default(),
+        ))
+        .unwrap();
+        rp.render_samples(&ctx, 1024);
+        let reference = pollster::block_on(rp.read_image(&ctx)).unwrap();
+        write(format!("{dir}/{name}_reference.f32"), &display(&reference));
+        write(format!("{dir}/{name}_noisy.f32"), &display(&noisy));
+        write(format!("{dir}/{name}_fallback.f32"), &display(&fallback));
+        write(format!("{dir}/{name}_neural.f32"), &neural);
+    }
+    assert!(ctx.take_errors().is_empty());
+}
