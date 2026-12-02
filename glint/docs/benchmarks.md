@@ -61,5 +61,8 @@ the test checks that. Cornell 256×256 at 64 spp on llvmpipe: 21,233,811 rays in
 
 **What this does not yet show.** The brief asks for rays per second on three GPU
 classes. Only two classes are available here: the Apple GPU on the iPhone, and the
-llvmpipe software renderer, which is not a GPU. The iPhone rays/s figure needs the
-counting build in the browser, which is not wired yet.
+llvmpipe software renderer, which is not a GPU. **iPhone (Apple GPU, Safari 27), counting build:** Sponza courtyard 512×340, full quality,
+32 samples: 8,645,512 rays in 86.0 ms, **100.5 M rays/s**, 1.55 rays per pixel per sample.
+The counting build adds a per-pixel write, and this run was a single run that includes some
+warm-up, so the time is higher than the default build's 2.06 ms per sample (66 ms for 32
+samples). Use the default build's timing for speed and this figure for ray throughput.
