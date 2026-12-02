@@ -206,3 +206,78 @@ fn load_from_memory_matches_path_load() {
     );
     assert_eq!(mem.bounds_min, path.bounds_min);
 }
+
+/// Diagnostic (ignored): where binary-BVH traversal spends its work on Sponza. Counts box
+/// tests, interior-node visits and triangle tests per camera ray, on the Sponza courtyard view.
+#[test]
+#[ignore]
+fn diagnose_sponza_traversal_work() {
+    use glint_core::{bvh, intersect, math::*};
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/assets/Sponza/Sponza.gltf");
+    if !p.exists() {
+        return;
+    }
+    let mut g = glint_io::gltf::load(&p).unwrap();
+    g.frame(0.0, 0.5);
+    let mut tris = g.scene.triangles.clone();
+    let nodes = bvh::build(&mut tris);
+    let origin = [0.0f32, 2.0, 0.0];
+    let target = [-10.0f32, 2.0, 0.0];
+    let fwd = normalize(sub(target, origin));
+    let right = normalize(cross(fwd, [0.0, 1.0, 0.0]));
+    let up = cross(right, fwd);
+    let th = (50f32.to_radians() * 0.5).tan();
+    let (mut boxes, mut interior, mut tri_tests, mut rays) = (0u64, 0u64, 0u64, 0u64);
+    for j in 0..64 {
+        for i in 0..64 {
+            let ndc = [(i as f32 + 0.5) / 32.0 - 1.0, 1.0 - (j as f32 + 0.5) / 32.0];
+            let d = normalize(add(
+                fwd,
+                add(scale(right, ndc[0] * th), scale(up, ndc[1] * th)),
+            ));
+            let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+            let mut best = f32::INFINITY;
+            let mut stack = vec![0usize];
+            while let Some(idx) = stack.pop() {
+                let n = &nodes[idx];
+                boxes += 1;
+                if intersect::ray_aabb(origin, inv, n.bmin, n.bmax, best).is_none() {
+                    continue;
+                }
+                if n.count > 0 {
+                    for k in n.left_first..n.left_first + n.count {
+                        tri_tests += 1;
+                        if let Some(t) = intersect::ray_triangle(origin, d, &tris[k as usize], best)
+                        {
+                            best = best.min(t);
+                        }
+                    }
+                } else {
+                    interior += 1;
+                    let (l, r) = (n.left_first as usize, n.left_first as usize + 1);
+                    boxes += 2;
+                    let tl = intersect::ray_aabb(origin, inv, nodes[l].bmin, nodes[l].bmax, best);
+                    let tr = intersect::ray_aabb(origin, inv, nodes[r].bmin, nodes[r].bmax, best);
+                    match (tl, tr) {
+                        (Some(a), Some(b)) => {
+                            let (near, far) = if a <= b { (l, r) } else { (r, l) };
+                            stack.push(far);
+                            stack.push(near);
+                        }
+                        (Some(_), None) => stack.push(l),
+                        (None, Some(_)) => stack.push(r),
+                        (None, None) => {}
+                    }
+                }
+            }
+            rays += 1;
+        }
+    }
+    let r = rays as f64;
+    eprintln!(
+        "per ray: box tests {:.1}, interior visits {:.1}, triangle tests {:.1}",
+        boxes as f64 / r,
+        interior as f64 / r,
+        tri_tests as f64 / r
+    );
+}

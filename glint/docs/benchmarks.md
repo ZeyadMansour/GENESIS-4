@@ -82,3 +82,12 @@ outward) passed every GPU test. On the iPhone, full-quality Sponza 512×340 took
 sample, against 2.06 ms for the binary BVH: about 2.4× slower. Both wide attempts lost on this
 device, so the traversal stays binary. The likely cause is extra decoding work per node
 visited, outweighing the saved traversal steps. Reverted in the commit after 3085e97.
+
+### Where traversal time goes (Sponza courtyard, binary BVH)
+
+Diagnostic `diagnose_sponza_traversal_work` (ignored test in `glint-io`), 64×64 primary rays
+through the courtyard view: per ray, about **184 box tests**, **60 interior-node visits** and
+only **5 triangle tests**. The time is in walking the tree and fetching nodes, not in
+triangle intersection. Wider nodes cut the number of steps, but each step fetches a larger
+node, which is why both wide layouts lost on the iPhone. Future traversal work should reduce
+node bytes or box tests per ray, not triangle tests.
