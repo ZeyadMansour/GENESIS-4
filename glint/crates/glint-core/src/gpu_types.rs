@@ -144,29 +144,6 @@ pub struct GpuBvhNode {
     pub count: u32,
 }
 
-/// Compact 4-wide BVH node, 64 bytes, one per binary node index (so references stay valid).
-/// Child boxes are quantised to bytes inside the node's own box: child `k`'s min on axis `a`
-/// is `origin[a] + q_min · 2^e[a]`, and its max is `origin[a] + q_max · 2^e[a]`, with
-/// the quantised bounds rounded outward so they always contain the child. Byte `k` of `kinds`
-/// is 0 (empty), 0x80 (interior, `refs[k]` is a node index) or a leaf count `1..=127`
-/// (`refs[k]` is the first triangle, or the first instance in a TLAS). WGSL twin: `GpuBvhNode`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub struct GpuWideNode {
-    /// Lower corner of the node's box.
-    pub origin: [f32; 3],
-    /// Per-axis exponents `e + 127` in bytes 0..2 (scale = 2^(e)).
-    pub exps: u32,
-    /// Child kind and count, one byte per child.
-    pub kinds: u32,
-    /// Quantised child boxes: child `k`, component `c` (0..2 min, 3..5 max) is byte `6k + c`.
-    pub qbox: [u32; 6],
-    /// Child references (see `kinds`).
-    pub refs: [u32; 4],
-    /// Padding to 64 bytes.
-    pub _p: u32,
-}
-
 /// Triangle in vertex + edge form. WGSL twin: `GpuTriangle`. 48 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -274,7 +251,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<CameraUniforms>(), 64);
         assert_eq!(std::mem::size_of::<PathParams>(), 80);
         assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
-        assert_eq!(std::mem::size_of::<GpuWideNode>(), 64);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
         assert_eq!(std::mem::size_of::<VertexAttr>(), 48);
