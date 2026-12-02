@@ -126,22 +126,36 @@ impl PathParams {
     pub const FLAG_SPECTRAL: u32 = 16;
 }
 
-/// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.
+/// One node of the flattened BVH, 16 bytes. WGSL twin: `GpuBvhNode`.
 ///
-/// Interior (`count == 0`): children are nodes `left_first` and
-/// `left_first + 1`. Leaf (`count > 0`): triangles
-/// `left_first .. left_first + count` of the (reordered) triangle buffer.
+/// Boxes are 16-bit fractions of the tree's frame (see `bvh::encode_tree`): `a` holds
+/// min.x and min.y, `b` holds min.z and max.x, `c` holds max.y and max.z, low half first.
+/// `d` holds the left child (interior) or first triangle (leaf) in its low 29 bits and the
+/// leaf triangle count (0 for interior) in its top 3 bits. A tree's frame is the two records
+/// before its root: lower corner and extent, as f32 bits in `a..c`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Pod, Zeroable)]
 pub struct GpuBvhNode {
-    /// Bounds minimum.
-    pub bmin: [f32; 3],
-    /// First child (interior) or first triangle (leaf).
-    pub left_first: u32,
-    /// Bounds maximum.
-    pub bmax: [f32; 3],
-    /// Triangle count (0 for interior nodes).
-    pub count: u32,
+    /// min.x (low half), min.y (high half).
+    pub a: u32,
+    /// min.z (low half), max.x (high half).
+    pub b: u32,
+    /// max.y (low half), max.z (high half).
+    pub c: u32,
+    /// Left child (interior) or first triangle (leaf), low 29 bits; leaf count in the top 3.
+    pub d: u32,
+}
+
+impl GpuBvhNode {
+    /// Leaf triangle count (0 for interior nodes).
+    pub fn count(&self) -> u32 {
+        self.d >> 29
+    }
+
+    /// Left child index (interior) or first triangle index (leaf).
+    pub fn first(&self) -> u32 {
+        self.d & ((1 << 29) - 1)
+    }
 }
 
 /// Triangle in vertex + edge form. WGSL twin: `GpuTriangle`. 48 bytes.
@@ -250,7 +264,7 @@ mod tests {
         assert_eq!(std::mem::align_of::<FrameUniforms>(), 4);
         assert_eq!(std::mem::size_of::<CameraUniforms>(), 64);
         assert_eq!(std::mem::size_of::<PathParams>(), 80);
-        assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
+        assert_eq!(std::mem::size_of::<GpuBvhNode>(), 16);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
         assert_eq!(std::mem::size_of::<VertexAttr>(), 48);

@@ -91,3 +91,11 @@ only **5 triangle tests**. The time is in walking the tree and fetching nodes, n
 triangle intersection. Wider nodes cut the number of steps, but each step fetches a larger
 node, which is why both wide layouts lost on the iPhone. Future traversal work should reduce
 node bytes or box tests per ray, not triangle tests.
+
+### Quantized BVH nodes (16 bytes) — awaiting device run
+
+Each tree (per prototype BLAS and the TLAS) is encoded as two frame records followed by 16-byte
+nodes: 16-bit box fractions of the tree frame, one extra quantization step of margin on each side
+(so f32 decode rounding cannot shrink a box). Traversal fetches half the bytes per node. Tests:
+core quantized-vs-brute ray test, shader layout, and the 30 GPU validation tests all pass on
+llvmpipe. Device timings: pending (iPhone Sponza `Full` and `Rays` runs on the republished pages).

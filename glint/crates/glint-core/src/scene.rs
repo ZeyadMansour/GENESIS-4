@@ -759,21 +759,15 @@ impl Scene {
         for tris_in in &protos {
             let mut tris = tris_in.clone();
             let local = bvh::build(&mut tris);
-            let node_base = nodes.len() as u32;
             let tri_base = triangles.len() as u32;
-            roots.push(node_base);
+            assert!(tri_base < 1 << 29, "triangle index exceeds 29 bits");
+            // The tree's frame records sit at `roots[i]`; its root node is two records later.
+            roots.push(nodes.len() as u32);
             local_bounds.push(bvh::Aabb {
                 min: local[0].bmin,
                 max: local[0].bmax,
             });
-            for mut n in local {
-                if n.count > 0 {
-                    n.left_first += tri_base;
-                } else {
-                    n.left_first += node_base;
-                }
-                nodes.push(n);
-            }
+            nodes.extend(bvh::encode_tree(&local, nodes.len() as u32, tri_base));
             for t in &tris {
                 triangles.push(GpuTriangle::from(t));
                 let flat = normalize(cross(sub(t.v[1], t.v[0]), sub(t.v[2], t.v[0])));
@@ -820,13 +814,11 @@ impl Scene {
             .iter()
             .map(|(p, m)| transformed_bounds(&local_bounds[*p as usize], m))
             .collect();
-        let tlas = bvh::build_tlas(&inst_bounds);
+        // The TLAS frame records sit at `tlas_base`; leaves hold instance indices, not ranges.
         let tlas_base = nodes.len() as u32;
-        for mut n in tlas {
-            if n.count == 0 {
-                n.left_first += tlas_base;
-            }
-            nodes.push(n);
+        if !inst_bounds.is_empty() {
+            let tlas = bvh::build_tlas(&inst_bounds);
+            nodes.extend(bvh::encode_tree(&tlas, tlas_base, 0));
         }
 
         // Integers are stored as numeric f32 values (exact below 2^24), never as bit

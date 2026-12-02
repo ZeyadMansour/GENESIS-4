@@ -79,10 +79,10 @@ fn shared_structs() -> Vec<Shared> {
             name: "GpuBvhNode",
             size: size_of::<GpuBvhNode>(),
             offsets: vec![
-                offset_of!(GpuBvhNode, bmin),
-                offset_of!(GpuBvhNode, left_first),
-                offset_of!(GpuBvhNode, bmax),
-                offset_of!(GpuBvhNode, count),
+                offset_of!(GpuBvhNode, a),
+                offset_of!(GpuBvhNode, b),
+                offset_of!(GpuBvhNode, c),
+                offset_of!(GpuBvhNode, d),
             ],
         },
         Shared {
