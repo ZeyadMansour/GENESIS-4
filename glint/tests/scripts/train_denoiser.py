@@ -128,6 +128,8 @@ def main():
     ap.add_argument("--crop", type=int, default=64)
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--grad-weight", type=float, default=0.0,
+                    help="weight of an L1 term on image gradients (edge-aware loss)")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -157,7 +159,13 @@ def main():
         by = np.stack([y_tr[i, y:y + c, xx:xx + c] for i, y, xx in zip(idx, ys, xs)])
         xb = torch.from_numpy(bx).permute(0, 3, 1, 2)
         yb = torch.from_numpy(by).permute(0, 3, 1, 2)
-        loss = (net(xb) - yb).abs().mean()
+        pred = net(xb)
+        loss = (pred - yb).abs().mean()
+        if args.grad_weight > 0:
+            gx = lambda t: t[..., :, 1:] - t[..., :, :-1]
+            gy = lambda t: t[..., 1:, :] - t[..., :-1, :]
+            loss = loss + args.grad_weight * ((gx(pred) - gx(yb)).abs().mean()
+                                              + (gy(pred) - gy(yb)).abs().mean())
         opt.zero_grad()
         loss.backward()
         opt.step()
