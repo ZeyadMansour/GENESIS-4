@@ -14,6 +14,7 @@
 
 pub mod caps;
 pub mod context;
+pub mod denoise;
 pub mod error;
 pub mod hello;
 pub mod kernel;

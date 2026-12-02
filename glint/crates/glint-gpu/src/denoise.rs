@@ -1,0 +1,345 @@
+//! M5 denoising, non-neural stage.
+//!
+//! * `kernels/aov.wgsl`: albedo and shading normal with hit distance, from one primary ray per
+//!   pixel (Schied et al. 2017, SVGF guide buffers).
+//! * `kernels/denoise.wgsl`: five edge-avoiding à-trous steps with strides 1, 2, 4, 8, 16
+//!   (Dammertz et al. 2010), weighted by colour, albedo, normal and depth.
+//!
+//! The filter reads the accumulation buffer and writes its own ping-pong buffers, so the
+//! accumulated image (the ground truth) is never modified.
+
+use crate::{GpuContext, GpuError, kernel, pathtracer, readback, wavefront::SharedResources};
+use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
+use glint_shaders::Defines;
+
+/// Number of à-trous steps (strides 1, 2, …, 2^(STEPS-1)).
+pub const ATROUS_STEPS: u32 = 5;
+
+/// Edge-stopping parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DenoiseSettings {
+    /// Std. dev. of the colour edge stop, in radiance units.
+    pub sigma_color: f32,
+    /// Std. dev. of the albedo edge stop (albedo in [0, 1]).
+    pub sigma_albedo: f32,
+    /// Exponent of the normal edge stop: `max(|n·m|, 1e-6)^normal_power`.
+    pub normal_power: f32,
+    /// Scale of the relative depth difference, `|d_p - d_q| / min(d_p, d_q)`.
+    pub sigma_depth: f32,
+}
+
+impl Default for DenoiseSettings {
+    fn default() -> Self {
+        Self {
+            // Tuned on the Cornell development scene (16 spp); see tests/denoise.rs.
+            sigma_color: 0.1,
+            sigma_albedo: 0.1,
+            normal_power: 32.0,
+            sigma_depth: 0.05,
+        }
+    }
+}
+
+/// Matches `DenoiseParams` in `kernels/denoise.wgsl` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct DenoiseParams {
+    width: u32,
+    height: u32,
+    stride: u32,
+    _p0: u32,
+    sigma_color: f32,
+    sigma_albedo: f32,
+    normal_power: f32,
+    sigma_depth: f32,
+}
+
+/// AOV and filter pipelines, their bind groups, and the ping-pong buffers.
+pub struct Denoiser {
+    width: u32,
+    height: u32,
+    aov_pipeline: wgpu::ComputePipeline,
+    aov_bg: wgpu::BindGroup,
+    prepare: wgpu::ComputePipeline,
+    atrous: wgpu::ComputePipeline,
+    prepare_bg: wgpu::BindGroup,
+    steps: Vec<wgpu::BindGroup>,
+    // Uniform buffers referenced by the bind groups: the prepare pass first, then one per step.
+    params: Vec<wgpu::Buffer>,
+    ping: wgpu::Buffer,
+    pong: wgpu::Buffer,
+}
+
+fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+const RO: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: true };
+const RW: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: false };
+const UNIFORM: wgpu::BufferBindingType = wgpu::BufferBindingType::Uniform;
+
+fn params_buffer(ctx: &GpuContext, p: &DenoiseParams) -> wgpu::Buffer {
+    ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("denoise-params"),
+        contents: bytemuck::bytes_of(p),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    })
+}
+
+impl Denoiser {
+    /// Build the AOV and filter pipelines over the scene buffers in `shared`. `aov_params` is a
+    /// `PathParams` uniform whose tile covers the whole image.
+    pub async fn new(
+        ctx: &GpuContext,
+        shared: &SharedResources<'_>,
+        aov_params: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        defines: &Defines,
+        settings: DenoiseSettings,
+    ) -> Result<Self, GpuError> {
+        let size = width as u64 * height as u64 * 16;
+        let storage = |label: &str| {
+            ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let albedo = storage("aov-albedo");
+        let normal = storage("aov-normal");
+        let ping = storage("atrous-ping");
+        let pong = storage("atrous-pong");
+
+        // AOV pass: the megakernel's scene bindings, plus the two guide outputs (6, 7).
+        let (aov_mod, _) = kernel::compile(ctx, "kernels/aov.wgsl", defines).await?;
+        let aov_bgl = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("aov-bgl"),
+            entries: &[
+                buffer_entry(0, UNIFORM),
+                buffer_entry(1, UNIFORM),
+                buffer_entry(2, RO),
+                buffer_entry(3, RO),
+                buffer_entry(4, RO),
+                buffer_entry(5, RO),
+                buffer_entry(6, RW),
+                buffer_entry(7, RW),
+                buffer_entry(8, RO),
+                pathtracer::texture_entry(9),
+                pathtracer::texture_entry(10),
+                pathtracer::texture_entry(12),
+                pathtracer::texture_entry(14),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                buffer_entry(16, RO),
+            ],
+        });
+        let aov_layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("aov-layout"),
+            bind_group_layouts: &[Some(&aov_bgl)],
+            immediate_size: 0,
+        });
+        let aov_pipeline =
+            kernel::compute_pipeline(ctx, "aov", &aov_mod, "main", Some(&aov_layout)).await?;
+        let aov_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aov-bg"),
+            layout: &aov_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: aov_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: shared.camera.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: shared.nodes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: shared.triangles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: shared.aux.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: shared.materials.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: albedo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: normal.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: shared.vattr.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(shared.base_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(shared.mr_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::Sampler(shared.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(shared.normal_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(shared.emissive_tex),
+                },
+                wgpu::BindGroupEntry { binding: 16, resource: shared.env.as_entire_binding() },
+            ],
+        });
+
+        // Filter passes share one layout: params, accum, albedo, guide, src, dst.
+        let (den_mod, _) = kernel::compile(ctx, "kernels/denoise.wgsl", defines).await?;
+        let den_bgl = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("denoise-bgl"),
+            entries: &[
+                buffer_entry(0, UNIFORM),
+                buffer_entry(1, RO),
+                buffer_entry(2, RO),
+                buffer_entry(3, RO),
+                buffer_entry(4, RO),
+                buffer_entry(5, RW),
+            ],
+        });
+        let den_layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("denoise-layout"),
+            bind_group_layouts: &[Some(&den_bgl)],
+            immediate_size: 0,
+        });
+        let prepare =
+            kernel::compute_pipeline(ctx, "prepare", &den_mod, "prepare", Some(&den_layout))
+                .await?;
+        let atrous =
+            kernel::compute_pipeline(ctx, "atrous", &den_mod, "atrous", Some(&den_layout)).await?;
+
+        let params = |stride: u32| DenoiseParams {
+            width,
+            height,
+            stride,
+            _p0: 0,
+            sigma_color: settings.sigma_color,
+            sigma_albedo: settings.sigma_albedo,
+            normal_power: settings.normal_power,
+            sigma_depth: settings.sigma_depth,
+        };
+        let bg = |label: &str, uniform: &wgpu::Buffer, src: &wgpu::Buffer, dst: &wgpu::Buffer| {
+            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &den_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: shared.accum.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: albedo.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: normal.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: src.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: dst.as_entire_binding() },
+                ],
+            })
+        };
+
+        // prepare: accum -> ping. Its `src` is pong (unused), so no buffer is both read and written.
+        let mut uniforms = Vec::new();
+        let prepare_params = params_buffer(ctx, &params(1));
+        let prepare_bg = bg("prepare-bg", &prepare_params, &pong, &ping);
+        uniforms.push(prepare_params);
+
+        // Step i reads ping -> writes pong when i is even, and pong -> ping when odd.
+        let mut steps = Vec::with_capacity(ATROUS_STEPS as usize);
+        for i in 0..ATROUS_STEPS {
+            let u = params_buffer(ctx, &params(1 << i));
+            let (src, dst) = if i.is_multiple_of(2) { (&ping, &pong) } else { (&pong, &ping) };
+            steps.push(bg("atrous-bg", &u, src, dst));
+            uniforms.push(u);
+        }
+
+        Ok(Self {
+            width,
+            height,
+            aov_pipeline,
+            aov_bg,
+            prepare,
+            atrous,
+            prepare_bg,
+            steps,
+            params: uniforms,
+            ping,
+            pong,
+        })
+    }
+
+    /// Replace the edge-stopping parameters for subsequent [`run`](Self::run) calls. Strides and
+    /// the bind groups are unchanged, so no pipeline is rebuilt.
+    pub fn set_settings(&self, ctx: &GpuContext, settings: DenoiseSettings) {
+        for (i, buf) in self.params.iter().enumerate() {
+            // Index 0 is the prepare pass (stride unused); index i+1 is step i with stride 2^i.
+            let stride = if i == 0 { 1 } else { 1u32 << (i - 1) };
+            let p = DenoiseParams {
+                width: self.width,
+                height: self.height,
+                stride,
+                _p0: 0,
+                sigma_color: settings.sigma_color,
+                sigma_albedo: settings.sigma_albedo,
+                normal_power: settings.normal_power,
+                sigma_depth: settings.sigma_depth,
+            };
+            ctx.queue.write_buffer(buf, 0, bytemuck::bytes_of(&p));
+        }
+    }
+
+    /// Buffer holding the filtered image after the last step.
+    fn result(&self) -> &wgpu::Buffer {
+        if (ATROUS_STEPS - 1).is_multiple_of(2) {
+            &self.pong
+        } else {
+            &self.ping
+        }
+    }
+
+    /// Run the AOV pass, the prepare pass and all filter steps on the current accumulation,
+    /// and return the filtered radiance as RGB, row-major.
+    pub async fn run(&self, ctx: &GpuContext) -> Result<Vec<f32>, GpuError> {
+        let groups = (self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoise") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("aov"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.aov_pipeline);
+            pass.set_bind_group(0, &self.aov_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("denoise-prepare"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.prepare);
+            pass.set_bind_group(0, &self.prepare_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        for bg in &self.steps {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("atrous"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.atrous);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        ctx.queue.submit(Some(enc.finish()));
+
+        let result = self.result();
+        let bytes = readback::read_buffer(ctx, result, result.size()).await?;
+        let texels: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
+        Ok(texels.iter().flat_map(|t| [t[0], t[1], t[2]]).collect())
+    }
+}

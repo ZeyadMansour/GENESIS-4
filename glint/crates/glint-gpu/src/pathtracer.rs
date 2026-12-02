@@ -53,6 +53,9 @@ pub struct PathTracerOptions {
     pub tile_size: u32,
     /// Surface format to build the present pipeline for (`None`: headless).
     pub present_format: Option<wgpu::TextureFormat>,
+    /// Build the denoiser (AOV pass and à-trous filter) for [`PathTracer::denoised`]. Off by
+    /// default; the accumulated image is the same either way.
+    pub denoise: bool,
 }
 
 impl Default for PathTracerOptions {
@@ -70,6 +73,7 @@ impl Default for PathTracerOptions {
             present_aces: false,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
+            denoise: false,
         }
     }
 }
@@ -118,6 +122,7 @@ pub struct PathTracer {
     stride: usize,
     params_buf: wgpu::Buffer,
     accum: wgpu::Buffer,
+    denoiser: Option<crate::denoise::Denoiser>,
     pipeline: wgpu::ComputePipeline,
     /// Per-pixel intersection counts (only with `PathTracerOptions::count_rays`).
     ray_counts: Option<wgpu::Buffer>,
@@ -151,7 +156,7 @@ pub fn plan_tiles(w: u32, h: u32, tile: u32) -> Vec<(u32, u32, u32, u32)> {
 }
 
 /// Sampled 2-D array texture binding (compute stage).
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -644,6 +649,53 @@ impl PathTracer {
             ),
         };
 
+        let denoiser = if opts.denoise {
+            let shared = crate::wavefront::SharedResources {
+                nodes: &nodes,
+                triangles: &tris,
+                aux: &aux,
+                materials: &mats,
+                accum: &accum,
+                emitters: &emitters,
+                vattr: &vattrs,
+                env: &env_buf,
+                camera: &camera_buf,
+                sobol: &sobol_buf,
+                ms: &ms_buf,
+                base_tex: &base_tex,
+                mr_tex: &mr_tex,
+                normal_tex: &normal_tex,
+                emissive_tex: &emissive_tex,
+                sampler: &sampler,
+            };
+            // The AOV pass traces the whole image in one dispatch: a full-image tile.
+            let aov_params = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("aov-params"),
+                contents: bytemuck::bytes_of(&PathParams {
+                    tile_x: 0,
+                    tile_y: 0,
+                    tile_w: settings.width,
+                    tile_h: settings.height,
+                    ..base_params
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            Some(
+                crate::denoise::Denoiser::new(
+                    ctx,
+                    &shared,
+                    &aov_params,
+                    settings.width,
+                    settings.height,
+                    &defines,
+                    crate::denoise::DenoiseSettings::default(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             settings,
             opts,
@@ -653,6 +705,7 @@ impl PathTracer {
             stride,
             params_buf,
             accum,
+            denoiser,
             pipeline,
             ray_counts: ray_buf,
             bind_group,
@@ -836,6 +889,30 @@ impl PathTracer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
+    }
+
+    /// Denoised image of the samples accumulated so far, as RGB row-major (the non-neural
+    /// fallback, see [`crate::denoise`]). The accumulation buffer is not modified. Requires
+    /// [`PathTracerOptions::denoise`].
+    pub async fn denoised(&self, ctx: &GpuContext) -> Result<Vec<f32>, GpuError> {
+        let d = self.denoiser.as_ref().ok_or_else(|| {
+            GpuError::Validation("denoised() needs PathTracerOptions::denoise".into())
+        })?;
+        d.run(ctx).await
+    }
+
+    /// Change the denoiser's edge-stopping parameters (see [`crate::denoise::DenoiseSettings`]).
+    /// Requires [`PathTracerOptions::denoise`].
+    pub fn set_denoise_settings(
+        &self,
+        ctx: &GpuContext,
+        settings: crate::denoise::DenoiseSettings,
+    ) -> Result<(), GpuError> {
+        let d = self.denoiser.as_ref().ok_or_else(|| {
+            GpuError::Validation("set_denoise_settings needs PathTracerOptions::denoise".into())
+        })?;
+        d.set_settings(ctx, settings);
+        Ok(())
     }
 
     /// Read back the accumulation buffer (`rgb` = radiance sum, `a` = samples).
