@@ -711,6 +711,49 @@ impl Scene {
         scene
     }
 
+    /// Glass-and-water caustic: a sphere of water (IOR 1.33, smooth dielectric, a stand-in
+    /// for a glass of water) resting on a white diffuse floor. A small area light sits
+    /// above it and there is no environment light, so the floor caustic under the sphere
+    /// is the only path that reaches the floor through a specular refractor. Used by the
+    /// M6 caustic baseline and the manifold NEE comparison.
+    pub fn glass_water_caustic() -> Self {
+        let mut scene = Scene::new(Camera {
+            origin: [0.0, 1.4, 4.2],
+            target: [0.0, 0.35, 0.0],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 40.0,
+        });
+        let floor = scene.add_material([0.8, 0.8, 0.8], [0.0; 3]);
+        let lamp = scene.add_material([0.0; 3], [60.0, 60.0, 60.0]);
+        let water = scene.add_glass(1.33);
+        // Floor, a 4 × 4 square centred on the origin.
+        scene.add_quad_facing(
+            [
+                [-2.0, 0.0, -2.0],
+                [2.0, 0.0, -2.0],
+                [2.0, 0.0, 2.0],
+                [-2.0, 0.0, 2.0],
+            ],
+            [0.0, 1.0, 0.0],
+            floor,
+        );
+        // Small square light facing down, 2 units above the floor.
+        scene.add_quad_facing(
+            [
+                [-0.15, 2.0, -0.15],
+                [0.15, 2.0, -0.15],
+                [0.15, 2.0, 0.15],
+                [-0.15, 2.0, 0.15],
+            ],
+            [0.0, 0.0, 0.0],
+            lamp,
+        );
+        // Water sphere resting on the floor.
+        scene.add_sphere([0.0, 0.6, 0.0], 0.6, water);
+        scene.environment = [0.0; 3];
+        scene
+    }
+
     /// Dispersion scene with a triangular prism (BK7-like, n = 1.5046 + 0.0042 / λ²).
     /// The prism runs along x (from −1.5 to 1.5). Its cross-section is a triangle in the
     /// y–z plane, with vertices (y, z) = (−1, −0.8), (1, −0.8) and (0, 0.9), so the apex faces
@@ -905,6 +948,7 @@ impl Scene {
             "glass-edge" => Some(Self::glass_edge()),
             "glass-edge-const" => Some(Self::glass_edge_with(0.0)),
             "glass-prism" => Some(Self::glass_prism()),
+            "glass-water-caustic" => Some(Self::glass_water_caustic()),
             _ => None,
         }
     }
@@ -914,6 +958,7 @@ impl Scene {
         "cornell",
         "glass-edge",
         "glass-prism",
+        "glass-water-caustic",
         "furnace",
         "furnace-0.5",
         "furnace-inside",
