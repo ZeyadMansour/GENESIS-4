@@ -9,7 +9,11 @@
 //! Hierarchies", 2007 (binning); J. Bikker's "How to build a BVH" series
 //! (node layout).
 
-use crate::{gpu_types::GpuBvhNode, math::*, scene::Triangle};
+use crate::{
+    gpu_types::{GpuBvhNode, GpuWideNode},
+    math::*,
+    scene::Triangle,
+};
 
 /// Leaves never hold more triangles than this.
 pub const MAX_LEAF_TRIS: usize = 4;
@@ -319,6 +323,129 @@ pub fn sah_cost(nodes: &[GpuBvhNode]) -> f32 {
         })
         .sum::<f32>()
         / root
+}
+
+/// Compact 4-wide form of a binary BVH, one entry per binary node index (`GpuWideNode`).
+/// Interior nodes collapse their children into up to four slots (largest interior child is
+/// expanded first); child boxes are quantised inside the node's box, rounded outward. Leaves
+/// get a wrapper with one leaf slot, so any node can serve as a traversal root.
+pub fn compact(nodes: &[GpuBvhNode]) -> Vec<GpuWideNode> {
+    nodes.iter().map(|node| wide_node(nodes, node)).collect()
+}
+
+/// One child slot before quantisation: the child's box and what it refers to.
+struct Slot {
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    /// 0x80 for an interior child (`r` is its node index); otherwise the leaf count.
+    kind: u32,
+    /// Node index (interior) or first triangle / instance (leaf).
+    r: u32,
+}
+
+fn wide_node(nodes: &[GpuBvhNode], node: &GpuBvhNode) -> GpuWideNode {
+    let slot_of = |idx: u32| -> Slot {
+        let cn = &nodes[idx as usize];
+        if cn.count == 0 {
+            Slot {
+                bmin: cn.bmin,
+                bmax: cn.bmax,
+                kind: 0x80,
+                r: idx,
+            }
+        } else {
+            Slot {
+                bmin: cn.bmin,
+                bmax: cn.bmax,
+                kind: cn.count,
+                r: cn.left_first,
+            }
+        }
+    };
+    let mut slots: Vec<Slot> = Vec::new();
+    if node.count > 0 {
+        slots.push(Slot {
+            bmin: node.bmin,
+            bmax: node.bmax,
+            kind: node.count,
+            r: node.left_first,
+        });
+    } else {
+        // Collapse: expand the largest interior child until there are four slots.
+        let mut ids: Vec<u32> = vec![node.left_first, node.left_first + 1];
+        while ids.len() < 4 {
+            let mut best: Option<(usize, f32)> = None;
+            for (k, &c) in ids.iter().enumerate() {
+                let cn = &nodes[c as usize];
+                if cn.count == 0 {
+                    let a = half_area(cn.bmin, cn.bmax);
+                    if best.is_none_or(|(_, ba)| a > ba) {
+                        best = Some((k, a));
+                    }
+                }
+            }
+            let Some((k, _)) = best else { break };
+            let c = ids.swap_remove(k) as usize;
+            ids.push(nodes[c].left_first);
+            ids.push(nodes[c].left_first + 1);
+        }
+        slots = ids.iter().map(|&c| slot_of(c)).collect();
+    }
+
+    let lo = node.bmin;
+    let mut exps = [0i32; 3];
+    let mut scale = [0.0f32; 3];
+    for a in 0..3 {
+        let extent = node.bmax[a] - lo[a];
+        let mut e = if extent > 0.0 {
+            (extent / 255.0).log2().ceil() as i32
+        } else {
+            -127
+        };
+        e = e.clamp(-127, 127);
+        // Smallest exponent with 255 · 2^e ≥ extent, so every quantised value fits in a byte.
+        while e < 127 && 255.0 * (e as f32).exp2() < extent {
+            e += 1;
+        }
+        exps[a] = e;
+        scale[a] = (e as f32).exp2();
+    }
+    let mut kinds = 0u32;
+    let mut refs = [0u32; 4];
+    let mut qbox = [0u32; 6];
+    for (k, slot) in slots.iter().enumerate().take(4) {
+        kinds |= slot.kind << (8 * k);
+        refs[k] = slot.r;
+        for a in 0..3 {
+            let q_lo = ((slot.bmin[a] - lo[a]) / scale[a])
+                .floor()
+                .clamp(0.0, 255.0) as u32;
+            let q_hi = ((slot.bmax[a] - lo[a]) / scale[a]).ceil().clamp(0.0, 255.0) as u32;
+            for (byte, value) in [(a, q_lo), (3 + a, q_hi)] {
+                let bit = 8 * ((k * 6 + byte) % 4);
+                qbox[(k * 6 + byte) / 4] |= value << bit;
+            }
+        }
+    }
+    let exps_packed =
+        (exps[0] + 127) as u32 | ((exps[1] + 127) as u32) << 8 | ((exps[2] + 127) as u32) << 16;
+    GpuWideNode {
+        origin: lo,
+        exps: exps_packed,
+        kinds,
+        qbox,
+        refs,
+        _p: 0,
+    }
+}
+
+/// Surface area of a box given by its corners (zero for an empty box).
+fn half_area(bmin: [f32; 3], bmax: [f32; 3]) -> f32 {
+    let d = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
+    if d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0 {
+        return 0.0;
+    }
+    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
 }
 
 #[cfg(test)]

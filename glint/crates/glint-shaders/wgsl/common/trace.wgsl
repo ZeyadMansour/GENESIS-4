@@ -16,6 +16,8 @@
 const T_MIN: f32 = 1e-5;
 const T_MAX: f32 = 1e30;
 const TRACE_STACK_SIZE: u32 = 64u;
+// Stack-entry marker for an interior node (leaves store their triangle or instance count).
+const WIDE_INTERIOR: u32 = 0xffffffffu;
 // Must equal glint_core::settings::TEXTURE_SIZE_PX (checked by a test in glint-shaders).
 const TEXTURE_SIZE: u32 = 1024u;
 const KIND_MISS: u32 = 0u;
@@ -34,11 +36,17 @@ struct CameraUniforms {
     _p1: u32,
 }
 
+// Compact 4-wide BVH node (CPU twin glint_core::gpu_types::GpuWideNode, 64 bytes). Child k's
+// box is quantised inside the node box: min = origin + q · 2^e, byte-packed per axis.
+// kinds byte k: 0 = empty, 0x80 = interior (refs[k] is a node index), else a leaf count
+// (refs[k] is the first triangle, or the first instance in a TLAS).
 struct GpuBvhNode {
-    bmin: vec3<f32>,
-    left_first: u32,
-    bmax: vec3<f32>,
-    count: u32,
+    origin: vec3<f32>,
+    exps: u32,
+    kinds: u32,
+    qbox: array<u32, 6>,
+    refs: array<u32, 4>,
+    _p: u32,
 }
 
 struct GpuTriangle {
@@ -288,20 +296,81 @@ fn hit_to_world_normal(hit: Hit, n: vec3<f32>) -> vec3<f32> {
     return inst_to_world_normal(hit.inst, n);
 }
 
+// Decoded child boxes of a compact node.
+fn wide_scale(n: GpuBvhNode) -> vec3<f32> {
+    return exp2(vec3<f32>(f32(n.exps & 0xffu), f32((n.exps >> 8u) & 0xffu), f32((n.exps >> 16u) & 0xffu)) - 127.0);
+}
+
+fn wide_byte(n: GpuBvhNode, idx: u32) -> f32 {
+    return f32((n.qbox[idx / 4u] >> (8u * (idx % 4u))) & 0xffu);
+}
+
+fn wide_min(n: GpuBvhNode, k: u32, sc: vec3<f32>) -> vec3<f32> {
+    return n.origin + vec3<f32>(wide_byte(n, 6u * k), wide_byte(n, 6u * k + 1u), wide_byte(n, 6u * k + 2u)) * sc;
+}
+
+fn wide_max(n: GpuBvhNode, k: u32, sc: vec3<f32>) -> vec3<f32> {
+    return n.origin + vec3<f32>(wide_byte(n, 6u * k + 3u), wide_byte(n, 6u * k + 4u), wide_byte(n, 6u * k + 5u)) * sc;
+}
+
+// Test the children of a compact interior node and push the hit ones, nearest last, so the
+// nearest is popped first. Stack entries are (reference, count or WIDE_INTERIOR).
+fn wide_push(stack: ptr<function, array<vec2<u32>, TRACE_STACK_SIZE>>, sp: ptr<function, u32>, node: GpuBvhNode, o: vec3<f32>, inv_d: vec3<f32>, tmax: f32) {
+    let sc = wide_scale(node);
+    var tt = array<f32, 4>(-1.0, -1.0, -1.0, -1.0);
+    var rr = array<u32, 4>(0u, 0u, 0u, 0u);
+    var cc = array<u32, 4>(0u, 0u, 0u, 0u);
+    for (var k = 0u; k < 4u; k++) {
+        let kind = (node.kinds >> (8u * k)) & 0xffu;
+        if (kind != 0u) {
+            let t = intersect_aabb(o, inv_d, wide_min(node, k, sc), wide_max(node, k, sc), tmax);
+            if (t < T_MAX) {
+                tt[k] = t;
+                rr[k] = node.refs[k];
+                cc[k] = select(kind & 0x7fu, WIDE_INTERIOR, kind == 0x80u);
+            }
+        }
+    }
+    // Insertion sort into descending t.
+    for (var i = 1u; i < 4u; i++) {
+        var j = i;
+        while (j > 0u && tt[j] > tt[j - 1u]) {
+            let t0 = tt[j];
+            tt[j] = tt[j - 1u];
+            tt[j - 1u] = t0;
+            let r0 = rr[j];
+            rr[j] = rr[j - 1u];
+            rr[j - 1u] = r0;
+            let c0 = cc[j];
+            cc[j] = cc[j - 1u];
+            cc[j - 1u] = c0;
+            j = j - 1u;
+        }
+    }
+    for (var k = 0u; k < 4u; k++) {
+        if (tt[k] >= 0.0) {
+            (*stack)[*sp] = vec2<u32>(rr[k], cc[k]);
+            *sp = *sp + 1u;
+        }
+    }
+}
+
 // Closest triangle hit in one prototype's BLAS, for a ray given in its local frame.
 fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit) -> Hit {
     var hit = hit_in;
     let safe_d = select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
     let inv_d = 1.0 / safe_d;
-    var stack: array<u32, TRACE_STACK_SIZE>;
+    var stack: array<vec2<u32>, TRACE_STACK_SIZE>;
     var sp = 1u;
-    stack[0] = root;
+    stack[0] = vec2<u32>(root, WIDE_INTERIOR);
     while (sp > 0u) {
         sp = sp - 1u;
-        let node = bvh_nodes[stack[sp]];
-        if (node.count > 0u) {
-            for (var k = 0u; k < node.count; k++) {
-                let idx = node.left_first + k;
+        let e = stack[sp];
+        if (e.y == WIDE_INTERIOR) {
+            wide_push(&stack, &sp, bvh_nodes[e.x], o, inv_d, hit.t);
+        } else {
+            for (var k = 0u; k < e.y; k++) {
+                let idx = e.x + k;
                 let t = intersect_triangle(o, d, triangles[idx], hit.t);
                 if (t < hit.t) {
                     hit.t = t;
@@ -310,20 +379,6 @@ fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit)
                     hit.material = triangles[idx].material;
                     hit.inst = inst;
                 }
-            }
-        } else {
-            let l = node.left_first;
-            let ln = bvh_nodes[l];
-            let rn = bvh_nodes[l + 1u];
-            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
-            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
-            // Push far first so the near child is popped first.
-            if (tl <= tr) {
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-            } else {
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
             }
         }
     }
@@ -338,27 +393,18 @@ fn intersect_tlas(o: vec3<f32>, d: vec3<f32>, hit_in: Hit) -> Hit {
     }
     let safe_d = select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
     let inv_d = 1.0 / safe_d;
-    var stack: array<u32, TRACE_STACK_SIZE>;
+    var stack: array<vec2<u32>, TRACE_STACK_SIZE>;
     var sp = 1u;
-    stack[0] = u32(aux[0].x);
+    stack[0] = vec2<u32>(u32(aux[0].x), WIDE_INTERIOR);
     while (sp > 0u) {
         sp = sp - 1u;
-        let node = bvh_nodes[stack[sp]];
-        if (node.count > 0u) {
-            let inst = node.left_first;
-            hit = intersect_blas(inst_root(inst), inst_to_local_point(inst, o), inst_to_local_dir(inst, d), inst, hit);
+        let e = stack[sp];
+        if (e.y == WIDE_INTERIOR) {
+            wide_push(&stack, &sp, bvh_nodes[e.x], o, inv_d, hit.t);
         } else {
-            let l = node.left_first;
-            let ln = bvh_nodes[l];
-            let rn = bvh_nodes[l + 1u];
-            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
-            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
-            if (tl <= tr) {
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-            } else {
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
+            for (var k = 0u; k < e.y; k++) {
+                let inst = e.x + k;
+                hit = intersect_blas(inst_root(inst), inst_to_local_point(inst, o), inst_to_local_dir(inst, d), inst, hit);
             }
         }
     }

@@ -5,7 +5,9 @@
 
 use crate::{
     bvh,
-    gpu_types::{CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuTriangle, VertexAttr},
+    gpu_types::{
+        CameraUniforms, GpuBvhNode, GpuEmitter, GpuMaterial, GpuTriangle, GpuWideNode, VertexAttr,
+    },
     math::*,
 };
 
@@ -225,7 +227,7 @@ pub fn transformed_bounds(local: &bvh::Aabb, m: &[[f32; 4]; 4]) -> bvh::Aabb {
 #[derive(Debug, Clone)]
 pub struct GpuScene {
     /// BVH nodes (empty if there are no triangles).
-    pub nodes: Vec<GpuBvhNode>,
+    pub nodes: Vec<GpuWideNode>,
     /// Emissive triangles (indices into `triangles`), for next-event estimation.
     pub emitters: Vec<GpuEmitter>,
     /// Sum of emitter areas.
@@ -854,7 +856,7 @@ impl Scene {
         }
 
         GpuScene {
-            nodes,
+            nodes: crate::bvh::compact(&nodes),
             emitters,
             light_area: cdf,
             triangles,
