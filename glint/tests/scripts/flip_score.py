@@ -7,7 +7,7 @@ def load(name):
     a = np.fromfile(f"{D}/{name}.f32", dtype="<f4").reshape(W, W, 3)
     return np.clip(a, 0.0, 1.0).astype(np.float32)
 print(f"{'scene':<15}{'noisy':>8}{'fallback':>10}{'neural':>9}   (FLIP, lower is better)")
-for scene in ["cornell", "furnace-inside", "glass-edge", "glass-prism"]:
+for scene in ["cornell", "furnace-inside", "glass-edge", "glass-prism", "unseen-prism"]:
     ref = load(f"{scene}_reference")
     vals = {}
     for kind in ["noisy", "fallback", "neural"]:

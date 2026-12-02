@@ -326,6 +326,7 @@ fn dump_heldout_images_for_flip() {
     for name in ["furnace-inside", "glass-edge", "glass-prism"] {
         scenes.push((name, Scene::builtin(name).expect("builtin scene")));
     }
+    scenes.push(("unseen-prism", unseen_prism_scene()));
     let write = |path: String, img: &[f32]| {
         let bytes: Vec<u8> = img.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(path, bytes).unwrap();
@@ -366,4 +367,97 @@ fn dump_heldout_images_for_flip() {
         write(format!("{dir}/{name}_neural.f32"), &neural);
     }
     assert!(ctx.take_errors().is_empty());
+}
+
+/// Unseen prism check. The generator's prism family was designed after the glass-prism builtin
+/// regressed, so the builtin is no longer a clean held-out score. This scene is a pentagonal
+/// dispersive prism at a different IOR, angle and position, on the same striped backdrop. Neither
+/// the generator nor any builtin produces it.
+fn unseen_prism_scene() -> Scene {
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 5.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let lit = scene.add_material([0.0; 3], [1.0; 3]);
+    let dark = scene.add_material([0.0; 3], [0.0; 3]);
+    let glass = scene.add_dispersive_glass(1.62, 0.006);
+    let towards = [0.0, 0.0, 5.0];
+    for j in 0..8 {
+        let y0 = -4.0 + j as f32;
+        let mat = if j % 2 == 0 { lit } else { dark };
+        scene.add_quad_facing(
+            [
+                [-10.0, y0, -3.0],
+                [10.0, y0, -3.0],
+                [10.0, y0 + 1.0, -3.0],
+                [-10.0, y0 + 1.0, -3.0],
+            ],
+            towards,
+            mat,
+        );
+    }
+    let poly: Vec<[f32; 2]> = (0..5)
+        .map(|k| {
+            let t = std::f32::consts::TAU * k as f32 / 5.0 + 0.3;
+            [0.9 * t.cos(), 0.9 * t.sin()]
+        })
+        .collect();
+    scene.add_prism(&poly, -0.9, 0.9, [0.6, 0.0, 0.2], 20.0, glass);
+    scene
+}
+
+#[test]
+#[ignore]
+fn unseen_prism_neural_vs_fallback() {
+    let Some(ctx) = ctx() else { return };
+    let scene = unseen_prism_scene();
+    let opts = PathTracerOptions {
+        denoise: true,
+        denoise_neural: true,
+        ..Default::default()
+    };
+    let mut pt = pollster::block_on(PathTracer::new(
+        &ctx,
+        &scene,
+        RenderSettings {
+            width: W,
+            height: W,
+            seed: 78,
+        },
+        opts,
+    ))
+    .unwrap();
+    pt.render_samples(&ctx, 16);
+    let noisy = pollster::block_on(pt.read_image(&ctx)).unwrap();
+    let fallback = pollster::block_on(pt.denoised(&ctx)).unwrap();
+    let neural = pollster::block_on(pt.denoised_neural(&ctx)).unwrap();
+    let mut rp = pollster::block_on(PathTracer::new(
+        &ctx,
+        &scene,
+        RenderSettings {
+            width: W,
+            height: W,
+            seed: 77,
+        },
+        PathTracerOptions::default(),
+    ))
+    .unwrap();
+    rp.render_samples(&ctx, 1024);
+    let reference = pollster::block_on(rp.read_image(&ctx)).unwrap();
+    assert!(ctx.take_errors().is_empty());
+    let r = display(&reference);
+    let n = W as usize;
+    let (dn, df) = (display(&noisy), display(&fallback));
+    eprintln!(
+        "unseen-prism    PSNR noisy {:.2} | fallback {:.2} | neural {:.2} dB; \
+         SSIM {:.4} | {:.4} | {:.4}",
+        metrics::psnr(&dn, &r, 1.0),
+        metrics::psnr(&df, &r, 1.0),
+        metrics::psnr(&neural, &r, 1.0),
+        metrics::ssim(&dn, &r, n, n, 1.0),
+        metrics::ssim(&df, &r, n, n, 1.0),
+        metrics::ssim(&neural, &r, n, n, 1.0),
+    );
 }

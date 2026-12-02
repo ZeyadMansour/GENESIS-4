@@ -497,7 +497,120 @@ impl Scene {
                 s.add_box([x, half[1], z], half, r.range(0.0, 90.0), material);
             }
         }
+        // Prisms: a random convex glass prism (3–5 sides) in about 40% of rooms, with random size,
+        // index of refraction, dispersion and yaw. Not the glass-prism builtin: its shape and
+        // placement are drawn per seed from the family.
+        if r.next() < 0.4 {
+            let sides = 3 + (r.next() * 3.0) as usize;
+            let radius = r.range(0.3, 0.5);
+            let mut angles: Vec<f32> = (0..sides)
+                .map(|_| r.range(0.0, std::f32::consts::TAU))
+                .collect();
+            angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let cross: Vec<[f32; 2]> = angles
+                .iter()
+                .map(|&t| {
+                    let rr = radius * r.range(0.7, 1.0);
+                    [rr * t.cos(), rr * t.sin()]
+                })
+                .collect();
+            let ior = r.range(1.3, 1.7);
+            let glass = if r.next() < 0.5 {
+                s.add_glass(ior)
+            } else {
+                s.add_dispersive_glass(ior, r.range(0.0, 0.01))
+            };
+            let centre = [r.range(-0.4, 0.4), r.range(0.6, 0.85), r.range(-0.5, 0.2)];
+            let half_len = r.range(0.2, 0.5);
+            s.add_prism(
+                &cross,
+                -half_len,
+                half_len,
+                centre,
+                r.range(0.0, 360.0),
+                glass,
+            );
+        }
         s
+    }
+
+    /// Convex prism: `cross` is a convex polygon in the (y, z) plane, extruded along x over
+    /// `[x0, x1]`, then yawed by `yaw_deg` about the vertical axis and moved to `centre`. Faces are
+    /// wound outward, so the prism is a closed refracting volume for any material.
+    pub fn add_prism(
+        &mut self,
+        poly: &[[f32; 2]],
+        x0: f32,
+        x1: f32,
+        centre: Vec3,
+        yaw_deg: f32,
+        material: u32,
+    ) {
+        let n = poly.len();
+        if n < 3 {
+            return;
+        }
+        let (sn, cs) = yaw_deg.to_radians().sin_cos();
+        let rot = |p: Vec3| {
+            [
+                cs * p[0] + sn * p[2] + centre[0],
+                p[1] + centre[1],
+                -sn * p[0] + cs * p[2] + centre[2],
+            ]
+        };
+        let pt = |x: f32, p: [f32; 2]| [x, p[0], p[1]];
+        let mut g = [0.0f32; 2];
+        for p in poly {
+            g[0] += p[0] / n as f32;
+            g[1] += p[1] / n as f32;
+        }
+        let mut tris: Vec<(Vec3, Vec3, Vec3, Vec3)> = Vec::new();
+        // Sides: a quad per edge, outward point beyond the edge midpoint.
+        for i in 0..n {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let (ey, ez) = (b[0] - a[0], b[1] - a[1]);
+            let len = (ey * ey + ez * ez).sqrt().max(1e-9);
+            let mut n2 = [ez / len, -ey / len];
+            if n2[0] * (mid[0] - g[0]) + n2[1] * (mid[1] - g[1]) < 0.0 {
+                n2 = [-n2[0], -n2[1]];
+            }
+            let out = rot(pt(0.0, [mid[0] + 5.0 * n2[0], mid[1] + 5.0 * n2[1]]));
+            let q = [
+                rot(pt(x0, a)),
+                rot(pt(x1, a)),
+                rot(pt(x1, b)),
+                rot(pt(x0, b)),
+            ];
+            tris.push((q[0], q[1], q[2], out));
+            tris.push((q[0], q[2], q[3], out));
+        }
+        // Caps: a fan per end, outward point beyond the end.
+        for (x, dir) in [(x0, -1.0f32), (x1, 1.0)] {
+            let out = rot(pt(x + 5.0 * dir, g));
+            for i in 1..n - 1 {
+                tris.push((
+                    rot(pt(x, poly[0])),
+                    rot(pt(x, poly[i])),
+                    rot(pt(x, poly[i + 1])),
+                    out,
+                ));
+            }
+        }
+        for (a, b, c, out) in tris {
+            let v = if dot(cross(sub(b, a), sub(c, a)), sub(out, a)) >= 0.0 {
+                [a, b, c]
+            } else {
+                [a, c, b]
+            };
+            self.triangles.push(Triangle {
+                v,
+                material,
+                n: None,
+                uv: None,
+                tan: None,
+            });
+        }
     }
 
     /// The Cornell box (M1 validation reference): white, red and green walls, a ceiling light.
