@@ -67,8 +67,8 @@ fn denoiser_beats_its_noisy_input_on_cornell() {
         denoise: true,
         ..Default::default()
     };
-    let mut pt = pollster::block_on(PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts))
-        .unwrap();
+    let mut pt =
+        pollster::block_on(PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts)).unwrap();
     pt.render_samples(&ctx, 16);
     let noisy = pollster::block_on(pt.read_image(&ctx)).unwrap();
     let accum_before = pollster::block_on(pt.read_accum(&ctx)).unwrap();
@@ -80,7 +80,10 @@ fn denoiser_beats_its_noisy_input_on_cornell() {
 
     // The accumulation (ground truth) is unchanged by denoising.
     let accum_after = pollster::block_on(pt.read_accum(&ctx)).unwrap();
-    assert_eq!(accum_before, accum_after, "denoising modified the accumulation buffer");
+    assert_eq!(
+        accum_before, accum_after,
+        "denoising modified the accumulation buffer"
+    );
 
     let r = display(&reference);
     let (dn, dd) = (display(&noisy), display(&denoised));
@@ -110,16 +113,32 @@ fn sweep_denoise_settings() {
     let Some(ctx) = ctx() else { return };
     let Some(reference) = golden() else { return };
     let r = display(&reference);
-    let settings = RenderSettings { width: W, height: W, seed: 41 };
-    let opts = PathTracerOptions { denoise: true, ..Default::default() };
-    let mut pt = pollster::block_on(PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts)).unwrap();
+    let settings = RenderSettings {
+        width: W,
+        height: W,
+        seed: 41,
+    };
+    let opts = PathTracerOptions {
+        denoise: true,
+        ..Default::default()
+    };
+    let mut pt =
+        pollster::block_on(PathTracer::new(&ctx, &Scene::cornell_box(), settings, opts)).unwrap();
     pt.render_samples(&ctx, 16);
     let noisy = pollster::block_on(pt.read_image(&ctx)).unwrap();
     let dn = display(&noisy);
-    eprintln!("noisy: PSNR {:.2} SSIM {:.4}", metrics::psnr(&dn, &r, 1.0), metrics::ssim(&dn, &r, W as usize, W as usize, 1.0));
+    eprintln!(
+        "noisy: PSNR {:.2} SSIM {:.4}",
+        metrics::psnr(&dn, &r, 1.0),
+        metrics::ssim(&dn, &r, W as usize, W as usize, 1.0)
+    );
     for sc in [0.02f32, 0.05, 0.1, 0.2, 0.4] {
         for sd in [0.05f32, 0.2] {
-            let s = DenoiseSettings { sigma_color: sc, sigma_depth: sd, ..Default::default() };
+            let s = DenoiseSettings {
+                sigma_color: sc,
+                sigma_depth: sd,
+                ..Default::default()
+            };
             pt.set_denoise_settings(&ctx, s).unwrap();
             let out = pollster::block_on(pt.denoised(&ctx)).unwrap();
             let d = display(&out);
@@ -141,8 +160,15 @@ fn heldout_scenes_denoise_fallback() {
     for name in ["furnace-inside", "glass-edge", "glass-prism"] {
         let scene = Scene::builtin(name).expect("builtin scene");
         let render = |spp: u32, seed: u32, denoise: bool| {
-            let opts = PathTracerOptions { denoise, ..Default::default() };
-            let settings = RenderSettings { width: W, height: W, seed };
+            let opts = PathTracerOptions {
+                denoise,
+                ..Default::default()
+            };
+            let settings = RenderSettings {
+                width: W,
+                height: W,
+                seed,
+            };
             let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
             pt.render_samples(&ctx, spp);
             let noisy = pollster::block_on(pt.read_image(&ctx)).unwrap();

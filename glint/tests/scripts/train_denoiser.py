@@ -133,7 +133,11 @@ def main():
     rng = np.random.default_rng(args.seed)
     torch.set_num_threads(4)
 
-    scenes, w, h = read_dataset(args.train)
+    # `train` may be a comma-separated list of dataset files (chunks dumped with different seeds).
+    parts = [read_dataset(p) for p in args.train.split(",")]
+    w, h = parts[0][1], parts[0][2]
+    assert all(p[1] == w and p[2] == h for p in parts), "chunk sizes differ"
+    scenes = np.concatenate([p[0] for p in parts], axis=0)
     x_tr, y_tr = features(scenes)
     scenes_h, _, _ = read_dataset(args.heldout)
     x_ho, y_ho = features(scenes_h)

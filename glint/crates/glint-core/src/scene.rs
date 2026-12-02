@@ -424,7 +424,13 @@ impl Scene {
             vfov_deg: 40.0,
         });
         let centre = [0.0, 1.0, 0.0];
-        let colour = |r: &mut Rng| [r.range(0.05, 0.85), r.range(0.05, 0.85), r.range(0.05, 0.85)];
+        let colour = |r: &mut Rng| {
+            [
+                r.range(0.05, 0.85),
+                r.range(0.05, 0.85),
+                r.range(0.05, 0.85),
+            ]
+        };
         // Walls: the Cornell layout, with random diffuse albedo, oriented into the room.
         let (x0, x1, y0, y1, z0, z1) = (-1.0f32, 1.0, 0.0, 2.0, -1.0, 1.0);
         let walls = [
@@ -441,7 +447,10 @@ impl Scene {
         // Ceiling emitter: a warm or cool panel under the ceiling.
         let power = r.range(6.0, 16.0);
         let tint = [r.range(0.8, 1.0), r.range(0.8, 1.0), r.range(0.8, 1.0)];
-        let light = s.add_material([0.0; 3], [power * tint[0], power * tint[1], power * tint[2]]);
+        let light = s.add_material(
+            [0.0; 3],
+            [power * tint[0], power * tint[1], power * tint[2]],
+        );
         let (lx, lz, ly) = (r.range(0.2, 0.5), r.range(0.2, 0.5), 1.98);
         s.add_quad_facing(
             [[-lx, ly, -lz], [lx, ly, -lz], [lx, ly, lz], [-lx, ly, lz]],

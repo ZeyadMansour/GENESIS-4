@@ -678,17 +678,19 @@ impl PathTracer {
                 sampler: &sampler,
             };
             // The AOV pass traces the whole image in one dispatch: a full-image tile.
-            let aov_params = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("aov-params"),
-                contents: bytemuck::bytes_of(&PathParams {
-                    tile_x: 0,
-                    tile_y: 0,
-                    tile_w: settings.width,
-                    tile_h: settings.height,
-                    ..base_params
-                }),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let aov_params = ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("aov-params"),
+                    contents: bytemuck::bytes_of(&PathParams {
+                        tile_x: 0,
+                        tile_y: 0,
+                        tile_w: settings.width,
+                        tile_h: settings.height,
+                        ..base_params
+                    }),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
             Some(
                 crate::denoise::Denoiser::new(
                     ctx,

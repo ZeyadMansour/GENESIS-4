@@ -133,7 +133,10 @@ async fn context() -> Result<GpuContext, GpuError> {
 /// depth, reference RGB (radiance, not tone-mapped).
 async fn cmd_dataset(args: &Args) -> Result<bool, String> {
     use std::io::Write;
-    let out = args.opt("--out").ok_or("dataset needs --out FILE")?.to_owned();
+    let out = args
+        .opt("--out")
+        .ok_or("dataset needs --out FILE")?
+        .to_owned();
     let count: u32 = args.get("--count", 64)?;
     let base: u32 = args.get("--seed", 0)?;
     let size: u32 = args.get("--size", 128)?;
@@ -144,7 +147,8 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out).map_err(|e| e.to_string())?);
     file.write_all(b"GLDS").map_err(|e| e.to_string())?;
     for v in [1u32, count, size, size] {
-        file.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(&v.to_le_bytes())
+            .map_err(|e| e.to_string())?;
     }
     for i in 0..count {
         let seed = base + i;
@@ -153,15 +157,26 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
         } else {
             glint_core::Scene::builtin(&source).ok_or(format!("unknown scene {source}"))?
         };
-        let noisy_settings = RenderSettings { width: size, height: size, seed: 2 * seed + 1 };
-        let opts = PathTracerOptions { denoise: true, ..Default::default() };
+        let noisy_settings = RenderSettings {
+            width: size,
+            height: size,
+            seed: 2 * seed + 1,
+        };
+        let opts = PathTracerOptions {
+            denoise: true,
+            ..Default::default()
+        };
         let mut noisy_pt = PathTracer::new(&ctx, &scene, noisy_settings, opts)
             .await
             .map_err(|e| e.to_string())?;
         noisy_pt.render_samples(&ctx, noisy_spp);
         let f = noisy_pt.features(&ctx).await.map_err(|e| e.to_string())?;
 
-        let ref_settings = RenderSettings { width: size, height: size, seed: 2 * seed + 2 };
+        let ref_settings = RenderSettings {
+            width: size,
+            height: size,
+            seed: 2 * seed + 2,
+        };
         let mut ref_pt = PathTracer::new(&ctx, &scene, ref_settings, PathTracerOptions::default())
             .await
             .map_err(|e| e.to_string())?;
@@ -180,7 +195,9 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
         file.write_all(&bytes).map_err(|e| e.to_string())?;
     }
     file.flush().map_err(|e| e.to_string())?;
-    println!("wrote {count} scenes ({size}x{size}, {noisy_spp} spp input, {ref_spp} spp reference) to {out}");
+    println!(
+        "wrote {count} scenes ({size}x{size}, {noisy_spp} spp input, {ref_spp} spp reference) to {out}"
+    );
     Ok(true)
 }
 

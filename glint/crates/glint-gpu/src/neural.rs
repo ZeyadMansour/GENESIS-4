@@ -176,48 +176,60 @@ impl ConvChain {
         defines: &Defines,
     ) -> Result<Self, GpuError> {
         let (module, _) = kernel::compile(ctx, "kernels/denoise_nn.wgsl", defines).await?;
-        let bgl = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nn-conv-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let bgl = ctx
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nn-conv-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                bgl_entry(1, RO),
-                bgl_entry(2, RO),
-                bgl_entry(3, RW),
-            ],
-        });
-        let layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nn-conv-layout"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let pipeline = kernel::compute_pipeline(ctx, "nn-conv", &module, "conv", Some(&layout)).await?;
+                    bgl_entry(1, RO),
+                    bgl_entry(2, RO),
+                    bgl_entry(3, RW),
+                ],
+            });
+        let layout = ctx
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nn-conv-layout"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+        let pipeline =
+            kernel::compute_pipeline(ctx, "nn-conv", &module, "conv", Some(&layout)).await?;
 
         let pixels = width as u64 * height as u64;
         let storage = |label: &str, floats: u64| {
             ctx.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: (pixels * floats * 4).max(16),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
         let input = storage("nn-input", 10);
         let output = storage("nn-output", 3);
-        let acts = [storage("nn-act-a", HIDDEN as u64), storage("nn-act-b", HIDDEN as u64)];
-        let weights_buf = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("nn-weights"),
-            contents: bytemuck::cast_slice(&weights.blob),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let acts = [
+            storage("nn-act-a", HIDDEN as u64),
+            storage("nn-act-b", HIDDEN as u64),
+        ];
+        let weights_buf = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("nn-weights"),
+                contents: bytemuck::cast_slice(&weights.blob),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
         // Layer i reads `input` (i = 0) or the buffer layer i-1 wrote, and writes `output` (last
         // layer) or activation buffer i % 2.
@@ -225,21 +237,35 @@ impl ConvChain {
         let mut uniforms = Vec::with_capacity(n);
         let mut passes = Vec::with_capacity(n);
         for (i, layer) in weights.layers.iter().enumerate() {
-            let u = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("nn-conv-params"),
-                contents: bytemuck::bytes_of(&ConvParams::new(layer, width, height)),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let u = ctx
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("nn-conv-params"),
+                    contents: bytemuck::bytes_of(&ConvParams::new(layer, width, height)),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
             let src: &wgpu::Buffer = if i == 0 { &input } else { &acts[(i - 1) % 2] };
             let dst: &wgpu::Buffer = if i + 1 == n { &output } else { &acts[i % 2] };
             let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("nn-conv-bg"),
                 layout: &bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: weights_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: src.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: dst.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: weights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: src.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: dst.as_entire_binding(),
+                    },
                 ],
             });
             passes.push(bg);
@@ -286,7 +312,9 @@ pub async fn infer_raw(
         .write_buffer(&chain.input, 0, bytemuck::cast_slice(input));
     let mut enc = ctx
         .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("nn-infer") });
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nn-infer"),
+        });
     chain.encode(&mut enc);
     ctx.queue.submit(Some(enc.finish()));
     let bytes = crate::readback::read_buffer(ctx, &chain.output, chain.output.size()).await?;
