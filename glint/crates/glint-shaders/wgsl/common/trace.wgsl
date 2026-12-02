@@ -15,7 +15,9 @@
 
 const T_MIN: f32 = 1e-5;
 const T_MAX: f32 = 1e30;
-const TRACE_STACK_SIZE: u32 = 64u;
+const TRACE_STACK_SIZE: u32 = 128u;
+// Empty wide-node slot (GpuWideItem.index).
+const WIDE_EMPTY: u32 = 0xffffffffu;
 // Must equal glint_core::settings::TEXTURE_SIZE_PX (checked by a test in glint-shaders).
 const TEXTURE_SIZE: u32 = 1024u;
 const KIND_MISS: u32 = 0u;
@@ -34,11 +36,20 @@ struct CameraUniforms {
     _p1: u32,
 }
 
+// One child slot of a wide node: child bounds and node index (WIDE_EMPTY if unused).
+struct WideItem {
+    bmin: vec3<f32>,
+    index: u32,
+    bmax: vec3<f32>,
+    _p: u32,
+}
+
 struct GpuBvhNode {
     bmin: vec3<f32>,
     left_first: u32,
     bmax: vec3<f32>,
     count: u32,
+    items: array<WideItem, 4>,
 }
 
 struct GpuTriangle {
@@ -288,6 +299,41 @@ fn hit_to_world_normal(hit: Hit, n: vec3<f32>) -> vec3<f32> {
     return inst_to_world_normal(hit.inst, n);
 }
 
+// Push the hit children of a wide interior node, nearest last so it is popped first.
+fn wide_push(stack: ptr<function, array<u32, TRACE_STACK_SIZE>>, sp: ptr<function, u32>, node: GpuBvhNode, o: vec3<f32>, inv_d: vec3<f32>, tmax: f32) {
+    var tt = array<f32, 4>(-1.0, -1.0, -1.0, -1.0);
+    var ii = array<u32, 4>(WIDE_EMPTY, WIDE_EMPTY, WIDE_EMPTY, WIDE_EMPTY);
+    for (var k = 0u; k < 4u; k++) {
+        let it = node.items[k];
+        if (it.index != WIDE_EMPTY) {
+            let t = intersect_aabb(o, inv_d, it.bmin, it.bmax, tmax);
+            if (t < T_MAX) {
+                tt[k] = t;
+                ii[k] = it.index;
+            }
+        }
+    }
+    // Insertion sort into descending t: the nearest child ends up last, so it is popped first.
+    for (var i = 1u; i < 4u; i++) {
+        var j = i;
+        while (j > 0u && tt[j] > tt[j - 1u]) {
+            let t0 = tt[j];
+            tt[j] = tt[j - 1u];
+            tt[j - 1u] = t0;
+            let i0 = ii[j];
+            ii[j] = ii[j - 1u];
+            ii[j - 1u] = i0;
+            j = j - 1u;
+        }
+    }
+    for (var k = 0u; k < 4u; k++) {
+        if (ii[k] != WIDE_EMPTY) {
+            (*stack)[*sp] = ii[k];
+            *sp = *sp + 1u;
+        }
+    }
+}
+
 // Closest triangle hit in one prototype's BLAS, for a ray given in its local frame.
 fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit) -> Hit {
     var hit = hit_in;
@@ -312,19 +358,7 @@ fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit)
                 }
             }
         } else {
-            let l = node.left_first;
-            let ln = bvh_nodes[l];
-            let rn = bvh_nodes[l + 1u];
-            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
-            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
-            // Push far first so the near child is popped first.
-            if (tl <= tr) {
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-            } else {
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
-            }
+            wide_push(&stack, &sp, node, o, inv_d, hit.t);
         }
     }
     return hit;
@@ -348,18 +382,7 @@ fn intersect_tlas(o: vec3<f32>, d: vec3<f32>, hit_in: Hit) -> Hit {
             let inst = node.left_first;
             hit = intersect_blas(inst_root(inst), inst_to_local_point(inst, o), inst_to_local_dir(inst, d), inst, hit);
         } else {
-            let l = node.left_first;
-            let ln = bvh_nodes[l];
-            let rn = bvh_nodes[l + 1u];
-            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
-            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
-            if (tl <= tr) {
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-            } else {
-                if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }
-                if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
-            }
+            wide_push(&stack, &sp, node, o, inv_d, hit.t);
         }
     }
     return hit;

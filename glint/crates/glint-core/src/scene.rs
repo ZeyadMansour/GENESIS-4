@@ -853,6 +853,10 @@ impl Scene {
             aux.push([roots[*p as usize] as f32, 0.0, 0.0, 0.0]);
         }
 
+        // Wide child slots for the traversal (the binary fields stay for the CPU reference).
+        let mut nodes = nodes;
+        crate::bvh::widen(&mut nodes);
+
         GpuScene {
             nodes,
             emitters,

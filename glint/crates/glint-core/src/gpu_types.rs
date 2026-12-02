@@ -126,7 +126,38 @@ impl PathParams {
     pub const FLAG_SPECTRAL: u32 = 16;
 }
 
-/// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.
+/// Slot marker for an empty wide-node child.
+pub const WIDE_EMPTY: u32 = u32::MAX;
+
+/// One child slot of a wide BVH node: the child's bounds and its node index (or
+/// [`WIDE_EMPTY`]). WGSL twin: `WideItem`. 32 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct GpuWideItem {
+    /// Child bounds minimum.
+    pub bmin: [f32; 3],
+    /// Child node index, or `WIDE_EMPTY`.
+    pub index: u32,
+    /// Child bounds maximum.
+    pub bmax: [f32; 3],
+    /// Padding.
+    pub _p: u32,
+}
+
+impl Default for GpuWideItem {
+    fn default() -> Self {
+        Self {
+            bmin: [0.0; 3],
+            index: WIDE_EMPTY,
+            bmax: [0.0; 3],
+            _p: 0,
+        }
+    }
+}
+
+/// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 160 bytes: the binary node
+/// (bounds, children, triangle range) followed by four wide child slots, used by traversal.
+/// The binary fields stay valid: the CPU reference traverses them.
 ///
 /// Interior (`count == 0`): children are nodes `left_first` and
 /// `left_first + 1`. Leaf (`count > 0`): triangles
@@ -142,6 +173,8 @@ pub struct GpuBvhNode {
     pub bmax: [f32; 3],
     /// Triangle count (0 for interior nodes).
     pub count: u32,
+    /// Up to four wide child slots (interior nodes; see `bvh::widen`).
+    pub items: [GpuWideItem; 4],
 }
 
 /// Triangle in vertex + edge form. WGSL twin: `GpuTriangle`. 48 bytes.
@@ -250,7 +283,7 @@ mod tests {
         assert_eq!(std::mem::align_of::<FrameUniforms>(), 4);
         assert_eq!(std::mem::size_of::<CameraUniforms>(), 64);
         assert_eq!(std::mem::size_of::<PathParams>(), 80);
-        assert_eq!(std::mem::size_of::<GpuBvhNode>(), 32);
+        assert_eq!(std::mem::size_of::<GpuBvhNode>(), 160);
         assert_eq!(std::mem::size_of::<GpuTriangle>(), 48);
         assert_eq!(std::mem::size_of::<GpuMaterial>(), 64);
         assert_eq!(std::mem::size_of::<VertexAttr>(), 48);
