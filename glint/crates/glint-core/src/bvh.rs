@@ -9,11 +9,7 @@
 //! Hierarchies", 2007 (binning); J. Bikker's "How to build a BVH" series
 //! (node layout).
 
-use crate::{
-    gpu_types::{GpuBvhNode, GpuWideItem},
-    math::*,
-    scene::Triangle,
-};
+use crate::{gpu_types::GpuBvhNode, math::*, scene::Triangle};
 
 /// Leaves never hold more triangles than this.
 pub const MAX_LEAF_TRIS: usize = 4;
@@ -484,58 +480,5 @@ mod tests {
         let nodes = build(&mut tris);
         let total: u32 = nodes.iter().filter(|n| n.count > 0).map(|n| n.count).sum();
         assert_eq!(total, 50);
-    }
-}
-
-/// Surface area of a box given by its corners (zero for an empty box).
-fn half_area(bmin: [f32; 3], bmax: [f32; 3]) -> f32 {
-    let d = [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]];
-    if d[0] < 0.0 || d[1] < 0.0 || d[2] < 0.0 {
-        return 0.0;
-    }
-    d[0] * d[1] + d[1] * d[2] + d[2] * d[0]
-}
-
-/// Fill the wide child slots of every interior node. Starting from its two binary children,
-/// each interior node repeatedly replaces its largest interior child by that child's two
-/// children, until it has four children or only leaves remain (the standard collapse of a
-/// binary BVH into 4-wide nodes). Leaves and unused slots are marked empty. Indices stay
-/// absolute, so the binary and wide views of the array agree.
-pub fn widen(nodes: &mut [GpuBvhNode]) {
-    let snapshot: Vec<GpuBvhNode> = nodes.to_vec();
-    for (i, node) in nodes.iter_mut().enumerate() {
-        node.items = [GpuWideItem::default(); 4];
-        if snapshot[i].count > 0 {
-            continue;
-        }
-        let l = snapshot[i].left_first;
-        let mut children: Vec<u32> = vec![l, l + 1];
-        while children.len() < 4 {
-            // Largest interior child, by surface area.
-            let mut best: Option<(usize, f32)> = None;
-            for (k, &c) in children.iter().enumerate() {
-                let cn = &snapshot[c as usize];
-                if cn.count == 0 {
-                    let a = half_area(cn.bmin, cn.bmax);
-                    if best.is_none_or(|(_, ba)| a > ba) {
-                        best = Some((k, a));
-                    }
-                }
-            }
-            let Some((k, _)) = best else { break };
-            let c = children.swap_remove(k);
-            let cn = &snapshot[c as usize];
-            children.push(cn.left_first);
-            children.push(cn.left_first + 1);
-        }
-        for (slot, &c) in children.iter().enumerate() {
-            let cn = &snapshot[c as usize];
-            node.items[slot] = GpuWideItem {
-                bmin: cn.bmin,
-                index: c,
-                bmax: cn.bmax,
-                _p: 0,
-            };
-        }
     }
 }
