@@ -18,6 +18,7 @@ pub mod denoise;
 pub mod error;
 pub mod hello;
 pub mod kernel;
+pub mod neural;
 pub mod pathtracer;
 pub mod readback;
 pub mod selftest;

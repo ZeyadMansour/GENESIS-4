@@ -126,6 +126,64 @@ async fn context() -> Result<GpuContext, GpuError> {
     .await
 }
 
+/// Training pairs for the denoiser (M5). Each scene is rendered twice: a noisy input of
+/// `--noisy-spp` samples with its AOV guides, and a reference of `--ref-spp` samples from an
+/// independent seed. File layout (little-endian): `GLDS`, u32 version (1), u32 scene count,
+/// u32 width, u32 height; then per scene, per pixel, 13 f32: noisy RGB, albedo RGB, normal XYZ,
+/// depth, reference RGB (radiance, not tone-mapped).
+async fn cmd_dataset(args: &Args) -> Result<bool, String> {
+    use std::io::Write;
+    let out = args.opt("--out").ok_or("dataset needs --out FILE")?.to_owned();
+    let count: u32 = args.get("--count", 64)?;
+    let base: u32 = args.get("--seed", 0)?;
+    let size: u32 = args.get("--size", 128)?;
+    let noisy_spp: u32 = args.get("--noisy-spp", 16)?;
+    let ref_spp: u32 = args.get("--ref-spp", 512)?;
+    let source = args.opt("--scene").unwrap_or("random").to_owned();
+    let ctx = context().await.map_err(|e| e.to_string())?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&out).map_err(|e| e.to_string())?);
+    file.write_all(b"GLDS").map_err(|e| e.to_string())?;
+    for v in [1u32, count, size, size] {
+        file.write_all(&v.to_le_bytes()).map_err(|e| e.to_string())?;
+    }
+    for i in 0..count {
+        let seed = base + i;
+        let scene = if source == "random" {
+            glint_core::Scene::random_room(seed as u64)
+        } else {
+            glint_core::Scene::builtin(&source).ok_or(format!("unknown scene {source}"))?
+        };
+        let noisy_settings = RenderSettings { width: size, height: size, seed: 2 * seed + 1 };
+        let opts = PathTracerOptions { denoise: true, ..Default::default() };
+        let mut noisy_pt = PathTracer::new(&ctx, &scene, noisy_settings, opts)
+            .await
+            .map_err(|e| e.to_string())?;
+        noisy_pt.render_samples(&ctx, noisy_spp);
+        let f = noisy_pt.features(&ctx).await.map_err(|e| e.to_string())?;
+
+        let ref_settings = RenderSettings { width: size, height: size, seed: 2 * seed + 2 };
+        let mut ref_pt = PathTracer::new(&ctx, &scene, ref_settings, PathTracerOptions::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        ref_pt.render_samples(&ctx, ref_spp);
+        let reference = ref_pt.read_image(&ctx).await.map_err(|e| e.to_string())?;
+
+        let mut record = Vec::with_capacity((size * size * 13) as usize);
+        for p in 0..(size * size) as usize {
+            record.extend_from_slice(&f.noisy[3 * p..3 * p + 3]);
+            record.extend_from_slice(&f.albedo[3 * p..3 * p + 3]);
+            record.extend_from_slice(&f.normal[3 * p..3 * p + 3]);
+            record.push(f.depth[p]);
+            record.extend_from_slice(&reference[3 * p..3 * p + 3]);
+        }
+        let bytes: Vec<u8> = record.iter().flat_map(|v| v.to_le_bytes()).collect();
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    file.flush().map_err(|e| e.to_string())?;
+    println!("wrote {count} scenes ({size}x{size}, {noisy_spp} spp input, {ref_spp} spp reference) to {out}");
+    Ok(true)
+}
+
 async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
     match cmd {
         "info" => {
@@ -358,6 +416,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             println!("mean rgb test {m_t:.4?}  ref {m_r:.4?}");
             Ok(true)
         }
+        "dataset" => cmd_dataset(args).await,
         "export-mitsuba" => {
             // Glint scene -> Mitsuba-readable directory (see glint_io::mitsuba).
             let path = args

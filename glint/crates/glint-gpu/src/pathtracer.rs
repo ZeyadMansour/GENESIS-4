@@ -56,6 +56,9 @@ pub struct PathTracerOptions {
     /// Build the denoiser (AOV pass and à-trous filter) for [`PathTracer::denoised`]. Off by
     /// default; the accumulated image is the same either way.
     pub denoise: bool,
+    /// Also build the neural denoiser from the embedded weights (requires `denoise`). Its output
+    /// is available through [`PathTracer::denoised_neural`].
+    pub denoise_neural: bool,
 }
 
 impl Default for PathTracerOptions {
@@ -74,6 +77,7 @@ impl Default for PathTracerOptions {
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
             denoise: false,
+            denoise_neural: false,
         }
     }
 }
@@ -649,6 +653,11 @@ impl PathTracer {
             ),
         };
 
+        let neural = if opts.denoise_neural {
+            Some(crate::neural::Weights::embedded().map_err(GpuError::Validation)?)
+        } else {
+            None
+        };
         let denoiser = if opts.denoise {
             let shared = crate::wavefront::SharedResources {
                 nodes: &nodes,
@@ -689,6 +698,7 @@ impl PathTracer {
                     settings.height,
                     &defines,
                     crate::denoise::DenoiseSettings::default(),
+                    neural.as_ref(),
                 )
                 .await?,
             )
@@ -899,6 +909,23 @@ impl PathTracer {
             GpuError::Validation("denoised() needs PathTracerOptions::denoise".into())
         })?;
         d.run(ctx).await
+    }
+
+    /// Neural denoised image (display RGB). Requires [`PathTracerOptions::denoise_neural`].
+    pub async fn denoised_neural(&self, ctx: &GpuContext) -> Result<Vec<f32>, GpuError> {
+        let d = self.denoiser.as_ref().ok_or_else(|| {
+            GpuError::Validation("denoised_neural() needs PathTracerOptions::denoise_neural".into())
+        })?;
+        d.run_neural(ctx).await
+    }
+
+    /// Denoiser inputs (noisy mean, albedo, normal, depth) for the samples accumulated so far.
+    /// Requires [`PathTracerOptions::denoise`].
+    pub async fn features(&self, ctx: &GpuContext) -> Result<crate::denoise::Features, GpuError> {
+        let d = self.denoiser.as_ref().ok_or_else(|| {
+            GpuError::Validation("features() needs PathTracerOptions::denoise".into())
+        })?;
+        d.features(ctx).await
     }
 
     /// Change the denoiser's edge-stopping parameters (see [`crate::denoise::DenoiseSettings`]).

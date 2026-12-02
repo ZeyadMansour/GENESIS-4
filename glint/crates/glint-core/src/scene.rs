@@ -398,6 +398,83 @@ impl Scene {
     /// Classic Cornell box, room `x∈[-1,1], y∈[0,2], z∈[-1,1]`, open towards
     /// +z where the camera sits, with a tall box and a sphere. The light
     /// quad's albedo is zero so it only emits (identical in every renderer).
+    /// Random Cornell-style room for denoiser training data (M5): five walls, a ceiling emitter and
+    /// 1–4 random objects (diffuse, metal or glass), all drawn from `seed`. Deterministic per seed.
+    pub fn random_room(seed: u64) -> Self {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> f32 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 40) as f32 / (1u64 << 24) as f32
+            }
+            fn range(&mut self, lo: f32, hi: f32) -> f32 {
+                lo + (hi - lo) * self.next()
+            }
+        }
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..4 {
+            r.next();
+        }
+        let mut s = Scene::new(Camera {
+            origin: [r.range(-0.2, 0.2), r.range(0.9, 1.1), 3.9],
+            target: [0.0, 1.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            vfov_deg: 40.0,
+        });
+        let centre = [0.0, 1.0, 0.0];
+        let colour = |r: &mut Rng| [r.range(0.05, 0.85), r.range(0.05, 0.85), r.range(0.05, 0.85)];
+        // Walls: the Cornell layout, with random diffuse albedo, oriented into the room.
+        let (x0, x1, y0, y1, z0, z1) = (-1.0f32, 1.0, 0.0, 2.0, -1.0, 1.0);
+        let walls = [
+            ([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]), // floor
+            ([x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]), // ceiling
+            ([x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]), // back
+            ([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]), // left
+            ([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]), // right
+        ];
+        for (a, b, c, d) in walls {
+            let m = s.add_material(colour(&mut r), [0.0; 3]);
+            s.add_quad_facing([a, b, c, d], centre, m);
+        }
+        // Ceiling emitter: a warm or cool panel under the ceiling.
+        let power = r.range(6.0, 16.0);
+        let tint = [r.range(0.8, 1.0), r.range(0.8, 1.0), r.range(0.8, 1.0)];
+        let light = s.add_material([0.0; 3], [power * tint[0], power * tint[1], power * tint[2]]);
+        let (lx, lz, ly) = (r.range(0.2, 0.5), r.range(0.2, 0.5), 1.98);
+        s.add_quad_facing(
+            [[-lx, ly, -lz], [lx, ly, -lz], [lx, ly, lz], [-lx, ly, lz]],
+            centre,
+            light,
+        );
+        // Objects resting in the room.
+        let objects = 1 + (r.next() * 4.0) as u32;
+        for _ in 0..objects {
+            let kind = r.next();
+            let material = if kind < 0.5 {
+                s.add_material(colour(&mut r), [0.0; 3])
+            } else if kind < 0.75 {
+                let albedo = colour(&mut r);
+                let roughness = r.range(0.05, 0.5);
+                s.add_principled(albedo, 1.0, roughness, 0.5)
+            } else {
+                s.add_glass(1.5)
+            };
+            let x = r.range(-0.6, 0.6);
+            let z = r.range(-0.6, 0.4);
+            if r.next() < 0.5 {
+                let radius = r.range(0.15, 0.35);
+                s.add_sphere([x, radius, z], radius, material);
+            } else {
+                let half = [r.range(0.15, 0.35), r.range(0.15, 0.4), r.range(0.15, 0.35)];
+                s.add_box([x, half[1], z], half, r.range(0.0, 90.0), material);
+            }
+        }
+        s
+    }
+
+    /// The Cornell box (M1 validation reference): white, red and green walls, a ceiling light.
     pub fn cornell_box() -> Self {
         let mut s = Scene::new(Camera {
             origin: [0.0, 1.0, 3.9],

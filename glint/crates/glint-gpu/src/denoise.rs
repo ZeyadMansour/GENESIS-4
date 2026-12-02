@@ -8,6 +8,7 @@
 //! The filter reads the accumulation buffer and writes its own ping-pong buffers, so the
 //! accumulated image (the ground truth) is never modified.
 
+use crate::neural::{ConvChain, Weights};
 use crate::{GpuContext, GpuError, kernel, pathtracer, readback, wavefront::SharedResources};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
@@ -55,6 +56,19 @@ struct DenoiseParams {
     sigma_depth: f32,
 }
 
+/// Per-pixel inputs of the denoiser, row-major (see [`Denoiser::features`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Features {
+    /// Noisy mean radiance, RGB.
+    pub noisy: Vec<f32>,
+    /// Albedo, RGB (zero where the primary ray misses).
+    pub albedo: Vec<f32>,
+    /// Shading normal, XYZ (+Z where the ray misses).
+    pub normal: Vec<f32>,
+    /// Hit distance (1e4 where the ray misses).
+    pub depth: Vec<f32>,
+}
+
 /// AOV and filter pipelines, their bind groups, and the ping-pong buffers.
 pub struct Denoiser {
     width: u32,
@@ -69,6 +83,20 @@ pub struct Denoiser {
     params: Vec<wgpu::Buffer>,
     ping: wgpu::Buffer,
     pong: wgpu::Buffer,
+    albedo: wgpu::Buffer,
+    normal: wgpu::Buffer,
+    nn: Option<NeuralStage>,
+}
+
+/// Neural stage: pack the inputs, run the convolution chain, add the residual.
+struct NeuralStage {
+    chain: ConvChain,
+    pack: wgpu::ComputePipeline,
+    finish: wgpu::ComputePipeline,
+    io_bg: wgpu::BindGroup,
+    _io_uniform: wgpu::Buffer,
+    /// RGBA display output.
+    output: wgpu::Buffer,
 }
 
 fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
@@ -107,6 +135,7 @@ impl Denoiser {
         height: u32,
         defines: &Defines,
         settings: DenoiseSettings,
+        neural: Option<&Weights>,
     ) -> Result<Self, GpuError> {
         let size = width as u64 * height as u64 * 16;
         let storage = |label: &str| {
@@ -257,9 +286,17 @@ impl Denoiser {
             uniforms.push(u);
         }
 
+        let nn = match neural {
+            None => None,
+            Some(weights) => Some(
+                Self::build_neural(ctx, weights, &albedo, &normal, &ping, width, height, defines)
+                    .await?,
+            ),
+        };
         Ok(Self {
             width,
             height,
+            nn,
             aov_pipeline,
             aov_bg,
             prepare,
@@ -269,7 +306,130 @@ impl Denoiser {
             params: uniforms,
             ping,
             pong,
+            albedo,
+            normal,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_neural(
+        ctx: &GpuContext,
+        weights: &Weights,
+        albedo: &wgpu::Buffer,
+        normal: &wgpu::Buffer,
+        radiance: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        defines: &Defines,
+    ) -> Result<NeuralStage, GpuError> {
+        let chain = ConvChain::new(ctx, weights, width, height, defines).await?;
+        let (module, _) = kernel::compile(ctx, "kernels/denoise_nn_io.wgsl", defines).await?;
+        let bgl = ctx.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nn-io-bgl"),
+            entries: &[
+                buffer_entry(0, UNIFORM),
+                buffer_entry(1, RO),
+                buffer_entry(2, RO),
+                buffer_entry(3, RO),
+                buffer_entry(4, RW),
+                buffer_entry(5, RW),
+                buffer_entry(6, RO),
+            ],
+        });
+        let layout = ctx.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nn-io-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pack = kernel::compute_pipeline(ctx, "nn-pack", &module, "pack", Some(&layout)).await?;
+        let finish =
+            kernel::compute_pipeline(ctx, "nn-finish", &module, "finish", Some(&layout)).await?;
+        let io_uniform = ctx.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nn-io-params"),
+            contents: bytemuck::cast_slice(&[width, height, 0u32, 0u32]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let output = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nn-rgba"),
+            size: width as u64 * height as u64 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let io_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nn-io-bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: io_uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: radiance.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: albedo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: normal.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: chain.input.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: output.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: chain.output.as_entire_binding() },
+            ],
+        });
+        Ok(NeuralStage {
+            chain,
+            pack,
+            finish,
+            io_bg,
+            _io_uniform: io_uniform,
+            output,
+        })
+    }
+
+    /// Denoised image from the neural network, as RGB display values (Reinhard then gamma 1/2.2,
+    /// the mapping the network was trained on), row-major. Requires the denoiser to be built with
+    /// neural weights (`PathTracerOptions::denoise_neural`).
+    pub async fn run_neural(&self, ctx: &GpuContext) -> Result<Vec<f32>, GpuError> {
+        let nn = self.nn.as_ref().ok_or_else(|| {
+            GpuError::Validation("neural denoiser not built (denoise_neural option)".into())
+        })?;
+        let groups = (self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("denoise-nn") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("aov"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.aov_pipeline);
+            pass.set_bind_group(0, &self.aov_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("denoise-prepare"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.prepare);
+            pass.set_bind_group(0, &self.prepare_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nn-pack"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&nn.pack);
+            pass.set_bind_group(0, &nn.io_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        nn.chain.encode(&mut enc);
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nn-finish"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&nn.finish);
+            pass.set_bind_group(0, &nn.io_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        ctx.queue.submit(Some(enc.finish()));
+        let bytes = readback::read_buffer(ctx, &nn.output, nn.output.size()).await?;
+        let texels: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
+        Ok(texels.iter().flat_map(|t| [t[0], t[1], t[2]]).collect())
     }
 
     /// Replace the edge-stopping parameters for subsequent [`run`](Self::run) calls. Strides and
@@ -299,6 +459,45 @@ impl Denoiser {
         } else {
             &self.ping
         }
+    }
+
+    /// Guide and input buffers for a training-data dump: the noisy mean radiance (after prepare),
+    /// albedo (RGB), shading normal (XYZ) and hit distance, one value per pixel, row-major.
+    pub async fn features(&self, ctx: &GpuContext) -> Result<Features, GpuError> {
+        let groups = (self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("features") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("aov"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.aov_pipeline);
+            pass.set_bind_group(0, &self.aov_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("denoise-prepare"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.prepare);
+            pass.set_bind_group(0, &self.prepare_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+        }
+        ctx.queue.submit(Some(enc.finish()));
+        let texels = |bytes: Vec<u8>| -> Vec<[f32; 4]> { bytemuck::cast_slice(&bytes).to_vec() };
+        let size = self.albedo.size();
+        let noisy = texels(readback::read_buffer(ctx, &self.ping, self.ping.size()).await?);
+        let albedo = texels(readback::read_buffer(ctx, &self.albedo, size).await?);
+        let normal = texels(readback::read_buffer(ctx, &self.normal, size).await?);
+        Ok(Features {
+            noisy: noisy.iter().flat_map(|t| [t[0], t[1], t[2]]).collect(),
+            albedo: albedo.iter().flat_map(|t| [t[0], t[1], t[2]]).collect(),
+            normal: normal.iter().flat_map(|t| [t[0], t[1], t[2]]).collect(),
+            depth: normal.iter().map(|t| t[3]).collect(),
+        })
     }
 
     /// Run the AOV pass, the prepare pass and all filter steps on the current accumulation,
