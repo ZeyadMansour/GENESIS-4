@@ -42,6 +42,10 @@ struct GpuEmitter {
 
 @group(0) @binding(6) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read> emitters: array<GpuEmitter>;
+// Ray counts per pixel (GLINT_COUNT_RAYS builds only): one per scene intersection query.
+#ifdef GLINT_COUNT_RAYS
+@group(0) @binding(17) var<storage, read_write> ray_counts: array<u32>;
+#endif
 
 const PI: f32 = 3.14159265358979;
 // Must equal glint_core::settings::RAY_EPSILON.
@@ -152,6 +156,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let area_on = nee_on && params.emitter_count > 0u && env_prob < 1.0;
     let env_on = nee_on && env_map && env_prob > 0.0;
 
+    var rays = 0u;
     var throughput = vec3<f32>(1.0);
     var radiance = vec3<f32>(0.0);
     // The previous BSDF-sampled vertex and that sample's density, for MIS on hits.
@@ -160,6 +165,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     for (var bounce = 0u; bounce <= params.max_bounces; bounce++) {
         let hit = intersect_scene(org, dir, T_MAX);
+        rays += 1u;
         if (hit.kind == KIND_MISS) {
             if (env_map) {
                 var w = 1.0;
@@ -231,6 +237,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cos_s = dot(n, wi_w);
             if (cos_l > 0.0 && cos_s > 0.0 && dist > RAY_EPS) {
                 let sh = intersect_scene(p + n * RAY_EPS, wi_w, dist * (1.0 - SHADOW_EPS));
+                rays += 1u;
                 if (sh.kind == KIND_MISS) {
                     let le = emission_at_bary(emitters[ei].tri, vec3<f32>(1.0 - s, s * (1.0 - r2), s * r2), tri.material);
                     let wi = vec3<f32>(dot(wi_w, t), dot(wi_w, b), dot(wi_w, n));
@@ -252,6 +259,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let cos_s = dot(n, es.dir);
             if (p_env > 0.0 && cos_s > 0.0) {
                 let sh = intersect_scene(p + n * RAY_EPS, es.dir, T_MAX);
+                rays += 1u;
                 if (sh.kind == KIND_MISS) {
                     let wi = vec3<f32>(dot(es.dir, t), dot(es.dir, b), dot(es.dir, n));
                     let f = bsdf_eval(mat, wo, wi);
@@ -331,4 +339,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         acc += vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
     accum[pixel] = acc;
+#ifdef GLINT_COUNT_RAYS
+    ray_counts[pixel] += rays;
+#endif
 }

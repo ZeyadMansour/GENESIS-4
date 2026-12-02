@@ -42,6 +42,10 @@ pub struct PathTracerOptions {
     /// Spectral transport with hero wavelengths and dispersion (megakernel only). Scenes
     /// must be grey: uncoloured albedo and emission, no textures, no environment map.
     pub spectral: bool,
+    /// Count scene intersection queries on the GPU (a separate kernel variant with one
+    /// extra storage buffer; off by default so the default kernel keeps the baseline
+    /// storage-buffer count). Megakernel only.
+    pub count_rays: bool,
     /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
     /// Off gives the M1 BSDF-only estimator (for variance comparisons).
     pub use_nee: bool,
@@ -62,6 +66,7 @@ impl Default for PathTracerOptions {
             wavefront: false,
             use_sobol: true,
             spectral: false,
+            count_rays: false,
             present_aces: false,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
@@ -114,6 +119,8 @@ pub struct PathTracer {
     params_buf: wgpu::Buffer,
     accum: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
+    /// Per-pixel intersection counts (only with `PathTracerOptions::count_rays`).
+    ray_counts: Option<wgpu::Buffer>,
     bind_group: wgpu::BindGroup,
     present: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
     wavefront: Option<crate::wavefront::Wavefront>,
@@ -445,39 +452,64 @@ impl PathTracer {
             _p1: 0,
         };
 
-        let defines = ctx.caps.shader_defines();
+        let mut defines = ctx.caps.shader_defines();
+        if opts.count_rays {
+            defines.flag("GLINT_COUNT_RAYS");
+        }
         let (module, _) = kernel::compile(ctx, "kernels/pathtrace.wgsl", &defines).await?;
+        let ray_buf: Option<wgpu::Buffer> = if opts.count_rays {
+            let zeros = vec![0u32; settings.pixel_count() as usize];
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("ray-counts"),
+                    contents: bytemuck::cast_slice(&zeros),
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                }),
+            )
+        } else {
+            None
+        };
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let mut bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = vec![
+            bgl_entry(0, wgpu::BufferBindingType::Uniform, true),
+            bgl_entry(1, wgpu::BufferBindingType::Uniform, false),
+            bgl_entry(2, ro, false),
+            bgl_entry(3, ro, false),
+            bgl_entry(4, ro, false),
+            bgl_entry(5, ro, false),
+            bgl_entry(
+                6,
+                wgpu::BufferBindingType::Storage { read_only: false },
+                false,
+            ),
+            bgl_entry(7, ro, false),
+            bgl_entry(8, ro, false),
+            texture_entry(9),
+            texture_entry(10),
+            texture_entry(12),
+            texture_entry(14),
+            bgl_entry(13, wgpu::BufferBindingType::Uniform, false),
+            bgl_entry(15, wgpu::BufferBindingType::Uniform, false),
+            bgl_entry(16, ro, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 11,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ];
+        if opts.count_rays {
+            bgl_entries.push(bgl_entry(
+                17,
+                wgpu::BufferBindingType::Storage { read_only: false },
+                false,
+            ));
+        }
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pathtrace-bgl"),
-            entries: &[
-                bgl_entry(0, wgpu::BufferBindingType::Uniform, true),
-                bgl_entry(1, wgpu::BufferBindingType::Uniform, false),
-                bgl_entry(2, ro, false),
-                bgl_entry(3, ro, false),
-                bgl_entry(4, ro, false),
-                bgl_entry(5, ro, false),
-                bgl_entry(
-                    6,
-                    wgpu::BufferBindingType::Storage { read_only: false },
-                    false,
-                ),
-                bgl_entry(7, ro, false),
-                bgl_entry(8, ro, false),
-                texture_entry(9),
-                texture_entry(10),
-                texture_entry(12),
-                texture_entry(14),
-                bgl_entry(13, wgpu::BufferBindingType::Uniform, false),
-                bgl_entry(15, wgpu::BufferBindingType::Uniform, false),
-                bgl_entry(16, ro, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 11,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &bgl_entries,
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pathtrace-layout"),
@@ -486,83 +518,90 @@ impl PathTracer {
         });
         let pipeline =
             kernel::compute_pipeline(ctx, "pathtrace", &module, "main", Some(&layout)).await?;
+        let mut bg_entries: Vec<wgpu::BindGroupEntry> = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &params_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<PathParams>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: camera_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: nodes.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: tris.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: aux.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: mats.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: accum.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: emitters.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: vattrs.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(&base_tex),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(&mr_tex),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(&normal_tex),
+            },
+            wgpu::BindGroupEntry {
+                binding: 14,
+                resource: wgpu::BindingResource::TextureView(&emissive_tex),
+            },
+            wgpu::BindGroupEntry {
+                binding: 13,
+                resource: ms_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 15,
+                resource: sobol_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 16,
+                resource: env_buf.as_entire_binding(),
+            },
+        ];
+        if let Some(b) = &ray_buf {
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 17,
+                resource: b.as_entire_binding(),
+            });
+        }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pathtrace-bg"),
             layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &params_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<PathParams>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: camera_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: nodes.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: tris.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: aux.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: mats.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: accum.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: emitters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: vattrs.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(&base_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(&mr_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(&normal_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(&emissive_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: ms_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 15,
-                    resource: sobol_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: env_buf.as_entire_binding(),
-                },
-            ],
+            entries: &bg_entries,
         });
 
         // Wavefront passes need more storage buffers than the megakernel: use them only
@@ -615,6 +654,7 @@ impl PathTracer {
             params_buf,
             accum,
             pipeline,
+            ray_counts: ray_buf,
             bind_group,
             present,
             wavefront,
@@ -965,6 +1005,27 @@ impl PathTracer {
             labels.push(format!("shade {b}"));
         }
         Ok(labels.into_iter().zip(ms).collect())
+    }
+
+    /// Zero the ray counters (call before the samples you want to count).
+    pub fn clear_ray_counts(&self, ctx: &GpuContext) {
+        if let Some(b) = &self.ray_counts {
+            ctx.queue.write_buffer(b, 0, &vec![0u8; b.size() as usize]);
+        }
+    }
+
+    /// Scene intersection queries since the last `clear_ray_counts` (megakernel, counting build).
+    pub async fn ray_count(&self, ctx: &GpuContext) -> Result<u64, GpuError> {
+        let Some(b) = &self.ray_counts else {
+            return Err(GpuError::Validation(
+                "ray counting is off: set PathTracerOptions::count_rays".into(),
+            ));
+        };
+        let bytes = readback::read_buffer(ctx, b, b.size()).await?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64)
+            .sum())
     }
 
     /// Mean radiance image (`rgb` per pixel, sum / sample count).

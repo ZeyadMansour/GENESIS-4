@@ -263,6 +263,7 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 use_nee: !args.has("--no-nee"),
                 wavefront: args.has("--wavefront"),
                 spectral: args.has("--spectral"),
+                count_rays: args.has("--count-rays"),
                 // --no-mips samples only level 0, for isolating mip selection in comparisons.
                 mipmaps: !args.has("--no-mips"),
                 tile_size: args.get("--tile", glint_core::settings::DEFAULT_TILE_SIZE_PX)?,
@@ -272,10 +273,16 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             let mut pt = PathTracer::new(&ctx, &scene, settings, opts)
                 .await
                 .map_err(|e| e.to_string())?;
+            pt.clear_ray_counts(&ctx);
             let t = Instant::now();
             pt.render_samples(&ctx, spp);
             let img = pt.read_image(&ctx).await.map_err(|e| e.to_string())?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
+            let rays = if opts.count_rays {
+                Some(pt.ray_count(&ctx).await.map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
             if args.has("--json") {
                 // One machine-readable line for benchmark tables (see docs/benchmarks.md).
                 let mode = if opts.wavefront {
@@ -284,8 +291,13 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                     "megakernel"
                 };
                 let mpx_spp_s = settings.pixel_count() as f64 * spp as f64 / (ms / 1e3) / 1e6;
+                // Rays are reported only when counted (megakernel, --count-rays).
+                let rays_field = match rays {
+                    Some(n) => format!(",\"rays\":{n},\"rays_per_s\":{:.0}", n as f64 / (ms / 1e3)),
+                    None => String::new(),
+                };
                 println!(
-                    "{{\"scene\":\"{name}\",\"width\":{},\"height\":{},\"spp\":{spp},\"bounces\":{},\"mode\":\"{mode}\",\"spectral\":{},\"tile\":{},\"ms\":{ms:.3},\"mpx_spp_per_s\":{mpx_spp_s:.3},\"adapter\":\"{}\",\"backend\":\"{}\"}}",
+                    "{{\"scene\":\"{name}\",\"width\":{},\"height\":{},\"spp\":{spp},\"bounces\":{},\"mode\":\"{mode}\",\"spectral\":{},\"tile\":{},\"ms\":{ms:.3},\"mpx_spp_per_s\":{mpx_spp_s:.3}{rays_field},\"adapter\":\"{}\",\"backend\":\"{}\"}}",
                     settings.width,
                     settings.height,
                     opts.max_bounces,

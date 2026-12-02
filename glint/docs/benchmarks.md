@@ -51,8 +51,15 @@ variation between runs.
 Sponza, from the tile size alone. The image is unchanged (bit-exact across tile sizes on
 Cornell).
 
+**Rays per second (GPU counter).** `glint render --count-rays --json` counts every
+scene intersection query on the GPU (megakernel only). The counter is a separate kernel
+variant with one extra storage buffer, so the default kernel keeps the baseline storage
+count. Counts are exact: a diffuse quad with NEE off gives 2 queries per pixel-sample, and
+the test checks that. Cornell 256×256 at 64 spp on llvmpipe: 21,233,811 rays in 2.2 s, about
+9.6 M rays/s (software renderer, counting build). The count scales linearly with samples
+(5.31 M at 16 spp, 21.23 M at 64 spp).
+
 **What this does not yet show.** The brief asks for rays per second on three GPU
 classes. Only two classes are available here: the Apple GPU on the iPhone, and the
-llvmpipe software renderer, which is not a GPU. Rays per second is also not reported:
-the renderer does not count rays on the GPU yet, so throughput is given in
-Mpx·spp/s instead.
+llvmpipe software renderer, which is not a GPU. The iPhone rays/s figure needs the
+counting build in the browser, which is not wired yet.

@@ -1427,3 +1427,56 @@ fn wavefront_spectral_matches_megakernel() {
         );
     }
 }
+
+/// Ray counter: a diffuse quad under a uniform environment, with next-event estimation off.
+/// Each sample traces two queries per pixel (the hit, then the escaping bounce), so the count
+/// must be exactly 2 · pixels · samples.
+#[test]
+fn ray_counter_matches_hand_count() {
+    let Some(ctx) = ctx() else { return };
+    let mut scene = Scene::new(glint_core::Camera {
+        origin: [0.0, 0.0, 3.0],
+        target: [0.0; 3],
+        up: [0.0, 1.0, 0.0],
+        vfov_deg: 30.0,
+    });
+    let m = scene.add_material([0.5; 3], [0.0; 3]);
+    let v = [
+        [-1.0f32, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+    ];
+    scene.triangles.push(glint_core::Triangle {
+        tan: None,
+        v: [v[0], v[1], v[2]],
+        material: m,
+        n: None,
+        uv: None,
+    });
+    scene.triangles.push(glint_core::Triangle {
+        tan: None,
+        v: [v[0], v[2], v[3]],
+        material: m,
+        n: None,
+        uv: None,
+    });
+    scene.environment = [1.0; 3];
+    let settings = RenderSettings {
+        width: 16,
+        height: 16,
+        seed: 1,
+    };
+    let opts = PathTracerOptions {
+        max_bounces: 8,
+        use_nee: false,
+        count_rays: true,
+        ..Default::default()
+    };
+    let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
+    pt.clear_ray_counts(&ctx);
+    pt.render_samples(&ctx, 8);
+    let counted = pollster::block_on(pt.ray_count(&ctx)).unwrap();
+    eprintln!("rays counted {counted}, expected {}", 2 * 16 * 16 * 8);
+    assert_eq!(counted, 2 * 16 * 16 * 8);
+}
