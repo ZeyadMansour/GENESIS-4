@@ -276,15 +276,35 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             pt.render_samples(&ctx, spp);
             let img = pt.read_image(&ctx).await.map_err(|e| e.to_string())?;
             let ms = t.elapsed().as_secs_f64() * 1e3;
-            println!(
-                "{name}: {}x{} @ {spp} spp, {} tiles/sample, {} rendered in {ms:.0} ms on {} ({})",
-                settings.width,
-                settings.height,
-                pt.tile_count(),
-                if opts.use_bvh { "BVH" } else { "brute force" },
-                ctx.caps.adapter_name,
-                ctx.caps.backend
-            );
+            if args.has("--json") {
+                // One machine-readable line for benchmark tables (see docs/benchmarks.md).
+                let mode = if opts.wavefront {
+                    "wavefront"
+                } else {
+                    "megakernel"
+                };
+                let mpx_spp_s = settings.pixel_count() as f64 * spp as f64 / (ms / 1e3) / 1e6;
+                println!(
+                    "{{\"scene\":\"{name}\",\"width\":{},\"height\":{},\"spp\":{spp},\"bounces\":{},\"mode\":\"{mode}\",\"spectral\":{},\"tile\":{},\"ms\":{ms:.3},\"mpx_spp_per_s\":{mpx_spp_s:.3},\"adapter\":\"{}\",\"backend\":\"{}\"}}",
+                    settings.width,
+                    settings.height,
+                    opts.max_bounces,
+                    opts.spectral,
+                    opts.tile_size,
+                    ctx.caps.adapter_name,
+                    ctx.caps.backend
+                );
+            } else {
+                println!(
+                    "{name}: {}x{} @ {spp} spp, {} tiles/sample, {} rendered in {ms:.0} ms on {} ({})",
+                    settings.width,
+                    settings.height,
+                    pt.tile_count(),
+                    if opts.use_bvh { "BVH" } else { "brute force" },
+                    ctx.caps.adapter_name,
+                    ctx.caps.backend
+                );
+            }
             if let Some(path) = args.opt("--out") {
                 let exposure: f32 = args.get("--exposure", 1.0)?;
                 let accum: Vec<[f32; 4]> = img

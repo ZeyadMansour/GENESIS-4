@@ -30,4 +30,29 @@ llvmpipe (LLVM 20.1.2, Mesa 25.2.8), Vulkan, 256×256, `glint render`:
 
 The BVH pays off roughly 10× at 3000 triangles and is neutral at 44. Relative
 numbers only: never quote software-adapter timings as performance. Real GPU
-numbers arrive with `glint bench` in M4.
+numbers come from `glint render --json` (see M4 below).
+
+## M4: device throughput (measured)
+
+Metric: megapixel-samples per second (Mpx·spp/s), from `glint render --json`
+(wall time of the render plus readback). Each figure is a single run; expect 5–10%
+variation between runs.
+
+| Device | Scene | Mode | Tile px | ms / sample | Mpx·spp/s |
+|---|---|---|---|---|---|
+| iPhone (Apple GPU, Safari 27) | Sponza courtyard 512×340 | ray-traced (1 bounce) | 512 | 1.75 | 99.5 |
+| iPhone (Apple GPU, Safari 27) | Sponza courtyard 512×340 | preview (2 bounces) | 512 | 1.91 | 91.1 |
+| iPhone (Apple GPU, Safari 27) | Sponza courtyard 512×340 | full (default bounces) | 512 | 2.06 | 84.5 |
+| iPhone (Apple GPU, Safari 27) | Sponza courtyard 512×340 | full (M2 config, 128 px tiles) | 128 | 3.19 | 54.6 |
+| llvmpipe (CPU, Vulkan, software) | Cornell 256×256 | megakernel, 32 bounces | 128 | — | 1.08 |
+| llvmpipe (CPU, Vulkan, software) | Cornell 256×256 | wavefront, 32 bounces | 128 | — | 0.94 |
+
+**Speedup over M2, measured:** 84.5 / 54.6 = 1.55× on the iPhone for full-quality
+Sponza, from the tile size alone. The image is unchanged (bit-exact across tile sizes on
+Cornell).
+
+**What this does not yet show.** The brief asks for rays per second on three GPU
+classes. Only two classes are available here: the Apple GPU on the iPhone, and the
+llvmpipe software renderer, which is not a GPU. Rays per second is also not reported:
+the renderer does not count rays on the GPU yet, so throughput is given in
+Mpx·spp/s instead.
