@@ -8,7 +8,7 @@
 //! The filter reads the accumulation buffer and writes its own ping-pong buffers, so the
 //! accumulated image (the ground truth) is never modified.
 
-use crate::neural::{ConvChain, Weights};
+use crate::neural::{ConvChain, INPUT_CHANNELS_TWO_GUIDE, Weights};
 use crate::{GpuContext, GpuError, kernel, pathtracer, readback, wavefront::SharedResources};
 use bytemuck::{Pod, Zeroable};
 use glint_shaders::Defines;
@@ -67,6 +67,12 @@ pub struct Features {
     pub normal: Vec<f32>,
     /// Hit distance (1e4 where the ray misses).
     pub depth: Vec<f32>,
+    /// Albedo behind smooth glass, RGB (equal to `albedo` where no glass is in the path).
+    pub glass_albedo: Vec<f32>,
+    /// Shading normal behind smooth glass, XYZ.
+    pub glass_normal: Vec<f32>,
+    /// Total path length through smooth glass to the first non-glass surface (1e4 on a miss).
+    pub glass_depth: Vec<f32>,
 }
 
 /// AOV and filter pipelines, their bind groups, and the ping-pong buffers.
@@ -75,8 +81,14 @@ pub struct Denoiser {
     height: u32,
     aov_pipeline: wgpu::ComputePipeline,
     aov_bg: wgpu::BindGroup,
-    /// Guide configuration uniform (binding 17): `glass != 0` traces guides through glass.
-    aov_cfg: wgpu::Buffer,
+    /// Second AOV dispatch: through-glass guides.
+    aov_bg_glass: wgpu::BindGroup,
+    /// The neural network takes the through-glass guides (17 input channels): `run` and
+    /// `run_neural` then dispatch the second AOV pass. `features` always does.
+    two_guide: bool,
+    /// Through-glass guide buffers (albedo, normal with depth in w).
+    glass_albedo: wgpu::Buffer,
+    glass_normal: wgpu::Buffer,
     prepare: wgpu::ComputePipeline,
     atrous: wgpu::ComputePipeline,
     prepare_bg: wgpu::BindGroup,
@@ -139,7 +151,6 @@ impl Denoiser {
         height: u32,
         defines: &Defines,
         settings: DenoiseSettings,
-        glass_guides: bool,
         neural: Option<&Weights>,
     ) -> Result<Self, GpuError> {
         let size = width as u64 * height as u64 * 16;
@@ -153,18 +164,25 @@ impl Denoiser {
         };
         let albedo = storage("aov-albedo");
         let normal = storage("aov-normal");
+        let glass_albedo = storage("aov-glass-albedo");
+        let glass_normal = storage("aov-glass-normal");
         let ping = storage("atrous-ping");
         let pong = storage("atrous-pong");
 
         // AOV pass: the megakernel's scene bindings, plus the two guide outputs (6, 7) and the
         // guide configuration (17).
-        let aov_cfg = ctx
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("aov-cfg"),
-                contents: bytemuck::cast_slice(&[u32::from(glass_guides), 0u32, 0u32, 0u32]),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
+        // The AOV kernel runs twice through one pipeline: first-hit guides (config 0 bounces) and
+        // through-glass guides (config 1, traces through smooth glass). Config 17 selects it.
+        let make_cfg = |glass: u32, label: &str| {
+            ctx.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents: bytemuck::cast_slice(&[glass, 0u32, 0u32, 0u32]),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                })
+        };
+        let cfg_first = make_cfg(0, "aov-cfg-first");
+        let cfg_glass = make_cfg(1, "aov-cfg-glass");
         let (aov_mod, _) = kernel::compile(ctx, "kernels/aov.wgsl", defines).await?;
         let aov_bgl = ctx
             .device
@@ -203,76 +221,19 @@ impl Denoiser {
             });
         let aov_pipeline =
             kernel::compute_pipeline(ctx, "aov", &aov_mod, "main", Some(&aov_layout)).await?;
-        let aov_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("aov-bg"),
-            layout: &aov_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 17,
-                    resource: aov_cfg.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: aov_params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: shared.camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: shared.nodes.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: shared.triangles.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: shared.aux.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: shared.materials.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: albedo.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: normal.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: shared.vattr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::TextureView(shared.base_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 10,
-                    resource: wgpu::BindingResource::TextureView(shared.mr_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 11,
-                    resource: wgpu::BindingResource::Sampler(shared.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 12,
-                    resource: wgpu::BindingResource::TextureView(shared.normal_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 14,
-                    resource: wgpu::BindingResource::TextureView(shared.emissive_tex),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 16,
-                    resource: shared.env.as_entire_binding(),
-                },
-            ],
-        });
+        let aov_bg = Self::aov_bind_group(
+            ctx, &aov_bgl, shared, aov_params, &cfg_first, &albedo, &normal, "aov-bg",
+        );
+        let aov_bg_glass = Self::aov_bind_group(
+            ctx,
+            &aov_bgl,
+            shared,
+            aov_params,
+            &cfg_glass,
+            &glass_albedo,
+            &glass_normal,
+            "aov-bg-glass",
+        );
 
         // Filter passes share one layout: params, accum, albedo, guide, src, dst.
         let (den_mod, _) = kernel::compile(ctx, "kernels/denoise.wgsl", defines).await?;
@@ -368,18 +329,31 @@ impl Denoiser {
             None => None,
             Some(weights) => Some(
                 Self::build_neural(
-                    ctx, weights, &albedo, &normal, &ping, width, height, defines,
+                    ctx,
+                    weights,
+                    &albedo,
+                    &normal,
+                    &glass_albedo,
+                    &glass_normal,
+                    &ping,
+                    width,
+                    height,
+                    defines,
                 )
                 .await?,
             ),
         };
+        let two_guide = neural.is_some_and(|w| w.input_channels() == INPUT_CHANNELS_TWO_GUIDE);
         Ok(Self {
             width,
             height,
             nn,
+            two_guide,
             aov_pipeline,
             aov_bg,
-            aov_cfg,
+            aov_bg_glass,
+            glass_albedo,
+            glass_normal,
             prepare,
             atrous,
             prepare_bg,
@@ -392,12 +366,99 @@ impl Denoiser {
         })
     }
 
+    /// Bind group for one AOV dispatch: the scene bindings, the guide outputs `albedo`/`normal`,
+    /// and the guide configuration `cfg` (binding 17).
+    #[allow(clippy::too_many_arguments)]
+    fn aov_bind_group(
+        ctx: &GpuContext,
+        aov_bgl: &wgpu::BindGroupLayout,
+        shared: &SharedResources<'_>,
+        aov_params: &wgpu::Buffer,
+        cfg: &wgpu::Buffer,
+        albedo: &wgpu::Buffer,
+        normal: &wgpu::Buffer,
+        label: &str,
+    ) -> wgpu::BindGroup {
+        ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: aov_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: cfg.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: aov_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: shared.camera.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: shared.nodes.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: shared.triangles.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: shared.aux.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: shared.materials.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: albedo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: normal.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: shared.vattr.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(shared.base_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: wgpu::BindingResource::TextureView(shared.mr_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::Sampler(shared.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(shared.normal_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: wgpu::BindingResource::TextureView(shared.emissive_tex),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: shared.env.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn build_neural(
         ctx: &GpuContext,
         weights: &Weights,
         albedo: &wgpu::Buffer,
         normal: &wgpu::Buffer,
+        glass_albedo: &wgpu::Buffer,
+        glass_normal: &wgpu::Buffer,
         radiance: &wgpu::Buffer,
         width: u32,
         height: u32,
@@ -417,6 +478,8 @@ impl Denoiser {
                     buffer_entry(4, RW),
                     buffer_entry(5, RW),
                     buffer_entry(6, RO),
+                    buffer_entry(7, RO),
+                    buffer_entry(8, RO),
                 ],
             });
         let layout = ctx
@@ -433,7 +496,7 @@ impl Denoiser {
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("nn-io-params"),
-                contents: bytemuck::cast_slice(&[width, height, 0u32, 0u32]),
+                contents: bytemuck::cast_slice(&[width, height, weights.input_channels(), 0u32]),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
         let output = ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -465,6 +528,14 @@ impl Denoiser {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: chain.input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: glass_albedo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: glass_normal.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
@@ -507,6 +578,10 @@ impl Denoiser {
             pass.set_pipeline(&self.aov_pipeline);
             pass.set_bind_group(0, &self.aov_bg, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            if self.two_guide {
+                pass.set_bind_group(0, &self.aov_bg_glass, &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            }
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -540,16 +615,6 @@ impl Denoiser {
         let bytes = readback::read_buffer(ctx, &nn.output, nn.output.size()).await?;
         let texels: &[[f32; 4]] = bytemuck::cast_slice(&bytes);
         Ok(texels.iter().flat_map(|t| [t[0], t[1], t[2]]).collect())
-    }
-
-    /// Trace the guides through smooth glass (`true`) or stop at the first hit (`false`, the
-    /// default). Applies to the fallback and the neural denoiser alike.
-    pub fn set_glass_guides(&self, ctx: &GpuContext, on: bool) {
-        ctx.queue.write_buffer(
-            &self.aov_cfg,
-            0,
-            bytemuck::cast_slice(&[u32::from(on), 0u32, 0u32, 0u32]),
-        );
     }
 
     /// Replace the edge-stopping parameters for subsequent [`run`](Self::run) calls. Strides and
@@ -598,6 +663,10 @@ impl Denoiser {
             pass.set_pipeline(&self.aov_pipeline);
             pass.set_bind_group(0, &self.aov_bg, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            if self.two_guide {
+                pass.set_bind_group(0, &self.aov_bg_glass, &[]);
+                pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            }
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -614,11 +683,22 @@ impl Denoiser {
         let noisy = texels(readback::read_buffer(ctx, &self.ping, self.ping.size()).await?);
         let albedo = texels(readback::read_buffer(ctx, &self.albedo, size).await?);
         let normal = texels(readback::read_buffer(ctx, &self.normal, size).await?);
+        let glass_albedo = texels(readback::read_buffer(ctx, &self.glass_albedo, size).await?);
+        let glass_normal = texels(readback::read_buffer(ctx, &self.glass_normal, size).await?);
         Ok(Features {
             noisy: noisy.iter().flat_map(|t| [t[0], t[1], t[2]]).collect(),
             albedo: albedo.iter().flat_map(|t| [t[0], t[1], t[2]]).collect(),
             normal: normal.iter().flat_map(|t| [t[0], t[1], t[2]]).collect(),
             depth: normal.iter().map(|t| t[3]).collect(),
+            glass_albedo: glass_albedo
+                .iter()
+                .flat_map(|t| [t[0], t[1], t[2]])
+                .collect(),
+            glass_normal: glass_normal
+                .iter()
+                .flat_map(|t| [t[0], t[1], t[2]])
+                .collect(),
+            glass_depth: glass_normal.iter().map(|t| t[3]).collect(),
         })
     }
 
@@ -638,6 +718,8 @@ impl Denoiser {
             });
             pass.set_pipeline(&self.aov_pipeline);
             pass.set_bind_group(0, &self.aov_bg, &[]);
+            pass.dispatch_workgroups(groups.0, groups.1, groups.2);
+            pass.set_bind_group(0, &self.aov_bg_glass, &[]);
             pass.dispatch_workgroups(groups.0, groups.1, groups.2);
         }
         {

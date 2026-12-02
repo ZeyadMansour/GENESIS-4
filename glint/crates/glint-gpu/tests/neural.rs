@@ -21,11 +21,6 @@ const TESTVEC: &str = concat!(
     "/tests/data/denoise_nn_testvec.bin"
 );
 
-/// `GLINT_GLASS_GUIDES=1` traces the denoiser guides through smooth glass (the v5 setting).
-fn glass_flag() -> bool {
-    std::env::var("GLINT_GLASS_GUIDES").as_deref() == Ok("1")
-}
-
 fn ctx() -> Option<GpuContext> {
     let opts = ContextOptions {
         allow_software: true,
@@ -51,20 +46,30 @@ fn display(img: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Parse `GLNT` test vector: (w, h, input H*W*10, expected H*W*3), little-endian f32.
-fn read_testvec(bytes: &[u8]) -> (u32, u32, Vec<f32>, Vec<f32>) {
+/// Parse a `GLNT` test vector: (w, h, channels, input H*W*C, expected H*W*3), little-endian f32.
+/// Version 1 has 10 channels implicitly; version 2 stores the channel count in its header.
+fn read_testvec(bytes: &[u8]) -> (u32, u32, u32, Vec<f32>, Vec<f32>) {
     assert_eq!(&bytes[..4], b"GLNT", "not a test vector");
     let rd = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    assert_eq!(rd(4), 1, "unsupported test vector version");
-    let (w, h) = (rd(8), rd(12));
-    let n_in = (w * h * 10) as usize;
+    let (w, h, channels, data) = match rd(4) {
+        1 => (rd(8), rd(12), 10, 16),
+        2 => (rd(8), rd(12), rd(16), 20),
+        v => panic!("unsupported test vector version {v}"),
+    };
+    let n_in = (w * h * channels) as usize;
     let n_out = (w * h * 3) as usize;
-    let floats: Vec<f32> = bytes[16..]
+    let floats: Vec<f32> = bytes[data..]
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     assert_eq!(floats.len(), n_in + n_out, "test vector size mismatch");
-    (w, h, floats[..n_in].to_vec(), floats[n_in..].to_vec())
+    (
+        w,
+        h,
+        channels,
+        floats[..n_in].to_vec(),
+        floats[n_in..].to_vec(),
+    )
 }
 
 #[test]
@@ -72,7 +77,12 @@ fn gpu_convolution_matches_pytorch_forward_pass() {
     let Some(ctx) = ctx() else { return };
     let weights = Weights::embedded().expect("embedded weights");
     let bytes = std::fs::read(TESTVEC).expect("tests/data/denoise_nn_testvec.bin");
-    let (w, h, input, expected) = read_testvec(&bytes);
+    let (w, h, channels, input, expected) = read_testvec(&bytes);
+    assert_eq!(
+        channels,
+        weights.input_channels(),
+        "test vector and weights disagree"
+    );
 
     // `infer_raw` returns the residual; the network output adds back the noisy RGB input.
     let residual = pollster::block_on(infer_raw(&ctx, &weights, &input, w, h)).unwrap();
@@ -83,7 +93,7 @@ fn gpu_convolution_matches_pytorch_forward_pass() {
     let mut max_err = 0f32;
     for p in 0..(w * h) as usize {
         for c in 0..3 {
-            let got = input[p * 10 + c] + residual[p * 3 + c];
+            let got = input[p * channels as usize + c] + residual[p * 3 + c];
             max_err = max_err.max((got - expected[p * 3 + c]).abs());
         }
     }
@@ -112,7 +122,6 @@ fn neural_denoiser_improves_on_cornell_and_reports_fallback() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
-        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt =
@@ -167,7 +176,6 @@ fn neural_pipeline_on_training_distribution_scene() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
-        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
@@ -205,8 +213,8 @@ fn neural_pipeline_on_training_distribution_scene() {
 
 #[test]
 fn cpu_packed_input_isolates_gpu_io_kernels() {
-    // Build the 10-channel input on the CPU from the same features the dataset used, run the
-    // conv chain, and compare with the GPU pack/finish path. Localises a bug to pack/finish.
+    // Build the input on the CPU from the same features the dataset used, run the conv chain,
+    // and compare with the GPU pack/finish path. Localises a bug to pack/finish.
     let Some(ctx) = ctx() else { return };
     let weights = Weights::embedded().expect("embedded weights");
     let scene = Scene::random_room(100_000);
@@ -218,7 +226,6 @@ fn cpu_packed_input_isolates_gpu_io_kernels() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
-        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt = pollster::block_on(PathTracer::new(&ctx, &scene, settings, opts)).unwrap();
@@ -231,19 +238,29 @@ fn cpu_packed_input_isolates_gpu_io_kernels() {
         (v / (1.0 + v)).powf(1.0 / 2.2)
     };
     let p = (W * W) as usize;
-    let mut input = vec![0f32; p * 10];
+    let cin = weights.input_channels() as usize;
+    let mut input = vec![0f32; p * cin];
     for i in 0..p {
+        let b = i * cin;
         for c in 0..3 {
-            input[i * 10 + c] = disp(f.noisy[i * 3 + c]);
-            input[i * 10 + 3 + c] = f.albedo[i * 3 + c];
-            input[i * 10 + 6 + c] = f.normal[i * 3 + c] * 0.5 + 0.5;
+            input[b + c] = disp(f.noisy[i * 3 + c]);
+            input[b + 3 + c] = f.albedo[i * 3 + c];
+            input[b + 6 + c] = f.normal[i * 3 + c] * 0.5 + 0.5;
         }
         let d = f.depth[i];
-        input[i * 10 + 9] = d / (1.0 + d);
+        input[b + 9] = d / (1.0 + d);
+        if cin == 17 {
+            for c in 0..3 {
+                input[b + 10 + c] = f.glass_albedo[i * 3 + c];
+                input[b + 13 + c] = f.glass_normal[i * 3 + c] * 0.5 + 0.5;
+            }
+            let gd = f.glass_depth[i];
+            input[b + 16] = gd / (1.0 + gd);
+        }
     }
     let residual = pollster::block_on(infer_raw(&ctx, &weights, &input, W, W)).unwrap();
     let cpu: Vec<f32> = (0..p * 3)
-        .map(|k| input[(k / 3) * 10 + k % 3] + residual[k])
+        .map(|k| input[(k / 3) * cin + k % 3] + residual[k])
         .collect();
 
     let max_gap = cpu
@@ -274,7 +291,6 @@ fn heldout_scenes_neural_vs_fallback() {
         let opts = PathTracerOptions {
             denoise: true,
             denoise_neural: true,
-            denoise_glass_guides: glass_flag(),
             ..Default::default()
         };
         let settings = RenderSettings {
@@ -344,7 +360,6 @@ fn dump_heldout_images_for_flip() {
         let opts = PathTracerOptions {
             denoise: true,
             denoise_neural: true,
-            denoise_glass_guides: glass_flag(),
             ..Default::default()
         };
         let settings = RenderSettings {
@@ -426,7 +441,6 @@ fn unseen_prism_neural_vs_fallback() {
     let opts = PathTracerOptions {
         denoise: true,
         denoise_neural: true,
-        denoise_glass_guides: glass_flag(),
         ..Default::default()
     };
     let mut pt = pollster::block_on(PathTracer::new(

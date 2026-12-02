@@ -128,9 +128,10 @@ async fn context() -> Result<GpuContext, GpuError> {
 
 /// Training pairs for the denoiser (M5). Each scene is rendered twice: a noisy input of
 /// `--noisy-spp` samples with its AOV guides, and a reference of `--ref-spp` samples from an
-/// independent seed. File layout (little-endian): `GLDS`, u32 version (1), u32 scene count,
-/// u32 width, u32 height; then per scene, per pixel, 13 f32: noisy RGB, albedo RGB, normal XYZ,
-/// depth, reference RGB (radiance, not tone-mapped).
+/// independent seed. File layout (little-endian): `GLDS`, u32 version (2), u32 scene count,
+/// u32 width, u32 height; then per scene, per pixel, 20 f32: noisy RGB, albedo RGB, normal XYZ,
+/// depth (first-hit guides), albedo RGB, normal XYZ, depth (through-glass guides), reference RGB
+/// (radiance, not tone-mapped).
 async fn cmd_dataset(args: &Args) -> Result<bool, String> {
     use std::io::Write;
     let out = args
@@ -143,12 +144,10 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
     let noisy_spp: u32 = args.get("--noisy-spp", 16)?;
     let ref_spp: u32 = args.get("--ref-spp", 512)?;
     let source = args.opt("--scene").unwrap_or("random").to_owned();
-    // Guides traced through smooth glass (the M5 glass-aware guides). Off by default.
-    let glass_guides = args.has("--glass-guides");
     let ctx = context().await.map_err(|e| e.to_string())?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(&out).map_err(|e| e.to_string())?);
     file.write_all(b"GLDS").map_err(|e| e.to_string())?;
-    for v in [1u32, count, size, size] {
+    for v in [2u32, count, size, size] {
         file.write_all(&v.to_le_bytes())
             .map_err(|e| e.to_string())?;
     }
@@ -166,7 +165,6 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
         };
         let opts = PathTracerOptions {
             denoise: true,
-            denoise_glass_guides: glass_guides,
             ..Default::default()
         };
         let mut noisy_pt = PathTracer::new(&ctx, &scene, noisy_settings, opts)
@@ -186,12 +184,17 @@ async fn cmd_dataset(args: &Args) -> Result<bool, String> {
         ref_pt.render_samples(&ctx, ref_spp);
         let reference = ref_pt.read_image(&ctx).await.map_err(|e| e.to_string())?;
 
-        let mut record = Vec::with_capacity((size * size * 13) as usize);
+        // Per pixel (20 f32): noisy RGB, albedo RGB, normal XYZ, depth (first-hit guides), then
+        // albedo RGB, normal XYZ, depth (through-glass guides), then reference RGB.
+        let mut record = Vec::with_capacity((size * size * 20) as usize);
         for p in 0..(size * size) as usize {
             record.extend_from_slice(&f.noisy[3 * p..3 * p + 3]);
             record.extend_from_slice(&f.albedo[3 * p..3 * p + 3]);
             record.extend_from_slice(&f.normal[3 * p..3 * p + 3]);
             record.push(f.depth[p]);
+            record.extend_from_slice(&f.glass_albedo[3 * p..3 * p + 3]);
+            record.extend_from_slice(&f.glass_normal[3 * p..3 * p + 3]);
+            record.push(f.glass_depth[p]);
             record.extend_from_slice(&reference[3 * p..3 * p + 3]);
         }
         let bytes: Vec<u8> = record.iter().flat_map(|v| v.to_le_bytes()).collect();

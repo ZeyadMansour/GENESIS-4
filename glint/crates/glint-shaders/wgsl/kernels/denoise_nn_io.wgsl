@@ -1,13 +1,15 @@
 // kernels/denoise_nn_io.wgsl
 // M5 neural denoiser: input packing and output residual. Display mapping is Reinhard then gamma
 // 1/2.2, the same as tests/scripts/train_denoiser.py.
-//   pack:   noisy mean radiance, albedo, normal and depth -> 10 input channels (HWC)
+//   pack:   noisy mean radiance and the first-hit guides, and (for the two-guide network) the
+//           through-glass guides -> `channels` input channels per pixel (HWC)
 //   finish: display(noisy) + network residual -> RGBA output
 
 struct IoParams {
     width: u32,
     height: u32,
-    _p0: u32,
+    // Input channels per pixel: 10 (first-hit) or 17 (first-hit + through-glass guides).
+    channels: u32,
     _p1: u32,
 }
 
@@ -18,6 +20,8 @@ struct IoParams {
 @group(0) @binding(4) var<storage, read_write> input: array<f32>;
 @group(0) @binding(5) var<storage, read_write> output: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> residual: array<f32>;
+@group(0) @binding(7) var<storage, read> glass_albedo: array<vec4<f32>>;
+@group(0) @binding(8) var<storage, read> glass_guide: array<vec4<f32>>;
 
 fn display(x: vec3<f32>) -> vec3<f32> {
     let v = max(x, vec3<f32>(0.0));
@@ -34,7 +38,7 @@ fn pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     let nd = display(radiance[i].rgb);
     let a = albedo[i].rgb;
     let n = guide[i].xyz * 0.5 + 0.5;
-    let b = i * 10u;
+    let b = i * io.channels;
     input[b] = nd.x;
     input[b + 1u] = nd.y;
     input[b + 2u] = nd.z;
@@ -45,6 +49,18 @@ fn pack(@builtin(global_invocation_id) gid: vec3<u32>) {
     input[b + 7u] = n.y;
     input[b + 8u] = n.z;
     input[b + 9u] = d / (1.0 + d);
+    if (io.channels == 17u) {
+        let ga = glass_albedo[i].rgb;
+        let gn = glass_guide[i].xyz * 0.5 + 0.5;
+        let gd = glass_guide[i].w;
+        input[b + 10u] = ga.x;
+        input[b + 11u] = ga.y;
+        input[b + 12u] = ga.z;
+        input[b + 13u] = gn.x;
+        input[b + 14u] = gn.y;
+        input[b + 15u] = gn.z;
+        input[b + 16u] = gd / (1.0 + gd);
+    }
 }
 
 @compute @workgroup_size(8, 8)

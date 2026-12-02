@@ -1,7 +1,7 @@
 //! M5 neural denoiser: weights and the convolution stack.
 //!
 //! The network (trained by `tests/scripts/train_denoiser.py`) is a 3×3 dilated convolution
-//! stack: 10 input channels, hidden width 32, dilations 1, 2, 4, 8, 1 with ReLU, then a 3-channel
+//! stack: 10 or 17 input channels (see [`Weights::input_channels`]), hidden width 32, dilations 1, 2, 4, 8, 1 with ReLU, then a 3-channel
 //! output layer. Its output is a residual on the display-mapped noisy image. Architecture and
 //! layout are documented in the training script; inference is `kernels/denoise_nn.wgsl`.
 
@@ -36,7 +36,18 @@ pub struct Weights {
     pub blob: Vec<f32>,
 }
 
+/// Input channels of the first-hit network: noisy RGB, albedo RGB, normal XYZ, depth.
+pub const INPUT_CHANNELS_FIRST_HIT: u32 = 10;
+/// Input channels of the two-guide network: the first-hit set followed by the through-glass set
+/// (albedo RGB, normal XYZ, depth).
+pub const INPUT_CHANNELS_TWO_GUIDE: u32 = 17;
+
 impl Weights {
+    /// Input channels per pixel this network consumes (10 or 17).
+    pub fn input_channels(&self) -> u32 {
+        self.layers.first().map_or(0, |l| l.cin)
+    }
+
     /// Parse a `GLNW` version-1 weight file.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         let word = |at: usize| -> Result<u32, String> {
@@ -76,8 +87,13 @@ impl Weights {
                 return Err("weight offsets exceed the blob".into());
             }
         }
-        if layers.first().map(|l| l.cin) != Some(10) || layers.last().map(|l| l.cout) != Some(3) {
-            return Err("expected 10 input and 3 output channels".into());
+        let cin = layers.first().map(|l| l.cin);
+        if !matches!(
+            cin,
+            Some(INPUT_CHANNELS_FIRST_HIT) | Some(INPUT_CHANNELS_TWO_GUIDE)
+        ) || layers.last().map(|l| l.cout) != Some(3)
+        {
+            return Err("expected 10 or 17 input channels and 3 output channels".into());
         }
         Ok(Self { layers, blob })
     }
@@ -217,7 +233,7 @@ impl ConvChain {
                 mapped_at_creation: false,
             })
         };
-        let input = storage("nn-input", 10);
+        let input = storage("nn-input", weights.input_channels() as u64);
         let output = storage("nn-output", 3);
         let acts = [
             storage("nn-act-a", HIDDEN as u64),

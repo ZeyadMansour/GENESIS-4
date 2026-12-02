@@ -224,14 +224,11 @@ const CASES: [Case; 4] = [
 fn heldout_new_scenes_neural_vs_fallback() {
     let Some(ctx) = ctx() else { return };
     let dump = std::env::var("GLINT_DUMP_DIR").ok();
-    let glass_guides = std::env::var("GLINT_GLASS_GUIDES").as_deref() == Ok("1");
-    eprintln!("glass guides: {glass_guides}");
     for (name, build) in CASES {
         let scene = build();
         let opts = PathTracerOptions {
             denoise: true,
             denoise_neural: true,
-            denoise_glass_guides: glass_guides,
             ..Default::default()
         };
         let mut pt = pollster::block_on(PathTracer::new(

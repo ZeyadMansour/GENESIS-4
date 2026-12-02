@@ -29,7 +29,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-LAYERS = [(10, 32, 1, 1), (32, 32, 2, 1), (32, 32, 4, 1), (32, 32, 8, 1), (32, 32, 1, 1), (32, 3, 1, 0)]
+LAYERS = [(17, 32, 1, 1), (32, 32, 2, 1), (32, 32, 4, 1), (32, 32, 8, 1), (32, 32, 1, 1), (32, 3, 1, 0)]
 REPO = Path(__file__).resolve().parents[2]
 
 
@@ -37,8 +37,8 @@ def read_dataset(path):
     raw = Path(path).read_bytes()
     assert raw[:4] == b"GLDS", "not a Glint dataset"
     version, count, w, h = struct.unpack("<4I", raw[4:20])
-    assert version == 1
-    data = np.frombuffer(raw, dtype="<f4", offset=20).reshape(count, h, w, 13)
+    assert version == 2, "dataset version 2 (20 floats per pixel) is required"
+    data = np.frombuffer(raw, dtype="<f4", offset=20).reshape(count, h, w, 20)
     return data, w, h
 
 
@@ -48,14 +48,24 @@ def display(x):
 
 
 def features(scenes):
-    """(N,H,W,10) inputs and (N,H,W,3) reference display targets."""
+    """(N,H,W,17) inputs and (N,H,W,3) reference display targets.
+
+    Inputs: display noisy RGB, first-hit albedo, normal, depth; then the through-glass albedo,
+    normal and depth (the two guide sets of the M5 denoiser).
+    """
     noisy = display(scenes[..., 0:3])
     albedo = scenes[..., 3:6]
     normal = scenes[..., 6:9] * 0.5 + 0.5
     depth = scenes[..., 9:10]
     depth = depth / (1.0 + depth)
-    x = np.concatenate([noisy, albedo, normal, depth], axis=-1).astype(np.float32)
-    target = display(scenes[..., 10:13]).astype(np.float32)
+    glass_albedo = scenes[..., 10:13]
+    glass_normal = scenes[..., 13:16] * 0.5 + 0.5
+    glass_depth = scenes[..., 16:17]
+    glass_depth = glass_depth / (1.0 + glass_depth)
+    x = np.concatenate(
+        [noisy, albedo, normal, depth, glass_albedo, glass_normal, glass_depth], axis=-1
+    ).astype(np.float32)
+    target = display(scenes[..., 17:20]).astype(np.float32)
     return x, target
 
 
@@ -101,20 +111,21 @@ def export(net, weights_path, testvec_path, x_sample):
         offset += w.size + b.size
     blob = np.concatenate(tensors).astype("<f4")
     out = bytearray(b"GLNW")
-    out += struct.pack("<II", 1, len(LAYERS))
+    out += struct.pack("<II", 1, len(LAYERS))  # GLNW version 1: layer records follow
     for h in header:
         out += struct.pack("<6I", *h)
     out += blob.tobytes()
     weights_path.parent.mkdir(parents=True, exist_ok=True)
     weights_path.write_bytes(bytes(out))
 
-    # Test vector: input (H,W,10) and output (H,W,3) from PyTorch, float32.
+    # Test vector (GLNT version 2): input (H,W,C) and output (H,W,3) from PyTorch, float32.
     x = x_sample.astype("<f4")
     net.eval()
     with torch.no_grad():
         y = net(torch.from_numpy(x_sample).permute(2, 0, 1)[None]).permute(0, 2, 3, 1)[0].numpy().astype("<f4")
     h, w = x.shape[:2]
-    tv = bytearray(b"GLNT") + struct.pack("<III", 1, w, h) + x.tobytes() + y.tobytes()
+    channels = x.shape[2]
+    tv = bytearray(b"GLNT") + struct.pack("<IIII", 2, w, h, channels) + x.tobytes() + y.tobytes()
     testvec_path.parent.mkdir(parents=True, exist_ok=True)
     testvec_path.write_bytes(bytes(tv))
 

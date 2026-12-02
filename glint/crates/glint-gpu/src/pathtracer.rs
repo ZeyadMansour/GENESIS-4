@@ -59,9 +59,6 @@ pub struct PathTracerOptions {
     /// Also build the neural denoiser from the embedded weights (requires `denoise`). Its output
     /// is available through [`PathTracer::denoised_neural`].
     pub denoise_neural: bool,
-    /// Trace the denoiser guides through smooth glass to the first non-glass surface (default
-    /// off, which keeps the first-hit guides). Requires `denoise`.
-    pub denoise_glass_guides: bool,
 }
 
 impl Default for PathTracerOptions {
@@ -81,7 +78,6 @@ impl Default for PathTracerOptions {
             present_format: None,
             denoise: false,
             denoise_neural: false,
-            denoise_glass_guides: false,
         }
     }
 }
@@ -657,15 +653,6 @@ impl PathTracer {
             ),
         };
 
-        if opts.denoise_neural && opts.denoise_glass_guides {
-            // The embedded network was trained on first-hit guides. Combining it with glass-traced
-            // guides would silently mismatch its inputs, so refuse the combination.
-            return Err(GpuError::Validation(
-                "denoise_neural is trained on first-hit guides; it cannot be combined with \
-                 denoise_glass_guides"
-                    .into(),
-            ));
-        }
         let neural = if opts.denoise_neural {
             Some(crate::neural::Weights::embedded().map_err(GpuError::Validation)?)
         } else {
@@ -713,7 +700,6 @@ impl PathTracer {
                     settings.height,
                     &defines,
                     crate::denoise::DenoiseSettings::default(),
-                    opts.denoise_glass_guides,
                     neural.as_ref(),
                 )
                 .await?,
