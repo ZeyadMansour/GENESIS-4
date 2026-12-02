@@ -66,3 +66,11 @@ llvmpipe software renderer, which is not a GPU. **iPhone (Apple GPU, Safari 27),
 The counting build adds a per-pixel write, and this run was a single run that includes some
 warm-up, so the time is higher than the default build's 2.06 ms per sample (66 ms for 32
 samples). Use the default build's timing for speed and this figure for ray throughput.
+
+### Wide BVH: tried, reverted
+
+A four-wide BVH (child slots widened in place, nodes 160 bytes instead of 32) was built and
+passed every GPU test. On the iPhone, full-quality Sponza 512×340 took 3.31 ms per sample,
+against 2.06 ms for the binary BVH: about 60% slower. Larger nodes cost more memory bandwidth
+than the saved traversal steps. The traversal was reverted (commit 5f63ce8); a more compact
+wide layout would be the next thing to try.
