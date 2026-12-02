@@ -18,21 +18,6 @@ pub const SAH_BINS: usize = 16;
 /// SAH cost of descending one node, relative to one triangle test.
 pub const TRAVERSAL_COST: f32 = 1.0;
 
-/// One node of the CPU-side tree, with exact f32 bounds. [`encode_tree`] produces the GPU form.
-/// Interior (`count == 0`): children are `left_first` and `left_first + 1`. Leaf: triangles
-/// `left_first .. left_first + count`.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct BvhNode {
-    /// Bounds minimum.
-    pub bmin: Vec3,
-    /// First child (interior) or first triangle (leaf).
-    pub left_first: u32,
-    /// Bounds maximum.
-    pub bmax: Vec3,
-    /// Triangle count (0 for interior nodes).
-    pub count: u32,
-}
-
 /// Axis-aligned bounding box.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Aabb {
@@ -79,7 +64,7 @@ impl Aabb {
 }
 
 struct Builder<'a> {
-    nodes: Vec<BvhNode>,
+    nodes: Vec<GpuBvhNode>,
     order: Vec<u32>,
     bounds: &'a [Aabb],
     centroids: &'a [Vec3],
@@ -87,7 +72,7 @@ struct Builder<'a> {
 
 /// Build a BVH over `tris`, reordering them so leaves are contiguous.
 /// Returns the flat node array (empty for an empty input).
-pub fn build(tris: &mut Vec<Triangle>) -> Vec<BvhNode> {
+pub fn build(tris: &mut Vec<Triangle>) -> Vec<GpuBvhNode> {
     let n = tris.len();
     if n == 0 {
         return Vec::new();
@@ -98,7 +83,7 @@ pub fn build(tris: &mut Vec<Triangle>) -> Vec<BvhNode> {
         .map(|b| scale(add(b.min, b.max), 0.5))
         .collect();
     let mut b = Builder {
-        nodes: vec![BvhNode::default()],
+        nodes: vec![GpuBvhNode::default()],
         order: (0..n as u32).collect(),
         bounds: &bounds,
         centroids: &centroids,
@@ -149,8 +134,8 @@ impl Builder<'_> {
         };
 
         let left = self.nodes.len();
-        self.nodes.push(BvhNode::default());
-        self.nodes.push(BvhNode::default());
+        self.nodes.push(GpuBvhNode::default());
+        self.nodes.push(GpuBvhNode::default());
         self.nodes[node].left_first = left as u32;
         self.nodes[node].count = 0;
         self.subdivide(left, first, mid - first);
@@ -235,7 +220,7 @@ impl Builder<'_> {
 /// axis). Leaves hold one instance: `count = 1` and `left_first` is the instance
 /// index (not offset). Interior children are adjacent, as in the BLAS layout.
 /// Indices are relative to the returned array.
-pub fn build_tlas(bounds: &[Aabb]) -> Vec<BvhNode> {
+pub fn build_tlas(bounds: &[Aabb]) -> Vec<GpuBvhNode> {
     if bounds.is_empty() {
         return Vec::new();
     }
@@ -244,7 +229,7 @@ pub fn build_tlas(bounds: &[Aabb]) -> Vec<BvhNode> {
         .map(|b| scale(add(b.min, b.max), 0.5))
         .collect();
     let mut order: Vec<u32> = (0..bounds.len() as u32).collect();
-    let mut nodes = vec![BvhNode::default()];
+    let mut nodes = vec![GpuBvhNode::default()];
     tlas_subdivide(
         &mut nodes,
         &mut order,
@@ -258,7 +243,7 @@ pub fn build_tlas(bounds: &[Aabb]) -> Vec<BvhNode> {
 }
 
 fn tlas_subdivide(
-    nodes: &mut Vec<BvhNode>,
+    nodes: &mut Vec<GpuBvhNode>,
     order: &mut [u32],
     bounds: &[Aabb],
     centroids: &[Vec3],
@@ -294,8 +279,8 @@ fn tlas_subdivide(
         .sort_by(|&a, &b| centroids[a as usize][axis].total_cmp(&centroids[b as usize][axis]));
     let half = count / 2;
     let left = nodes.len();
-    nodes.push(BvhNode::default());
-    nodes.push(BvhNode::default());
+    nodes.push(GpuBvhNode::default());
+    nodes.push(GpuBvhNode::default());
     nodes[node].left_first = left as u32;
     nodes[node].count = 0;
     tlas_subdivide(nodes, order, bounds, centroids, left, first, half);
@@ -311,11 +296,11 @@ fn tlas_subdivide(
 }
 
 /// SAH cost of a built tree (lower is better); used for benchmarking builders.
-pub fn sah_cost(nodes: &[BvhNode]) -> f32 {
+pub fn sah_cost(nodes: &[GpuBvhNode]) -> f32 {
     if nodes.is_empty() {
         return 0.0;
     }
-    let area = |n: &BvhNode| {
+    let area = |n: &GpuBvhNode| {
         Aabb {
             min: n.bmin,
             max: n.bmax,
@@ -334,136 +319,6 @@ pub fn sah_cost(nodes: &[BvhNode]) -> f32 {
         })
         .sum::<f32>()
         / root
-}
-
-// ---- GPU encoding ------------------------------------------------------------------
-
-/// Largest 16-bit fraction.
-const Q_MAX: f32 = 65535.0;
-
-/// Frame of a tree: lower corner and extent of its root box. Padded by 1e-4 of the largest
-/// coordinate or extent, so that f32 rounding in the decoder never shrinks a box.
-pub fn frame_for(root: Aabb) -> ([f32; 3], [f32; 3]) {
-    let mut scale = 1e-6f32;
-    for k in 0..3 {
-        scale = scale
-            .max(root.max[k] - root.min[k])
-            .max(root.min[k].abs())
-            .max(root.max[k].abs());
-    }
-    let pad = 1e-4 * scale;
-    let lo = [0, 1, 2].map(|k| root.min[k] - pad);
-    let hi = [0, 1, 2].map(|k| root.max[k] + pad);
-    (lo, [0, 1, 2].map(|k| hi[k] - lo[k]))
-}
-
-/// Encodes a built tree for the GPU: two frame records (lower corner, then extent, as f32 bits),
-/// then the nodes. The frame records sit at `base`, so the root is `base + 2`. Interior children
-/// are rebased to `base + 2` and leaf ranges by `tri_base`.
-pub fn encode_tree(local: &[BvhNode], base: u32, tri_base: u32) -> Vec<GpuBvhNode> {
-    let Some(root) = local.first() else {
-        return Vec::new();
-    };
-    let (lo, ext) = frame_for(Aabb {
-        min: root.bmin,
-        max: root.bmax,
-    });
-    let record = |v: [f32; 3]| GpuBvhNode {
-        a: v[0].to_bits(),
-        b: v[1].to_bits(),
-        c: v[2].to_bits(),
-        d: 0,
-    };
-    let mut out = vec![record(lo), record(ext)];
-    for n in local {
-        let mut m = *n;
-        if m.count > 0 {
-            m.left_first += tri_base;
-        } else {
-            m.left_first += base + 2;
-        }
-        assert!(m.left_first < 1 << 29, "BVH index exceeds 29 bits");
-        out.push(quantize(&m, lo, ext));
-    }
-    out
-}
-
-/// Quantizes one node into the frame `(lo, ext)`. Minima round down and maxima round up, each by
-/// one extra step, so the decoded box contains the exact one even after f32 rounding in the decoder
-/// (which is far below one step).
-pub fn quantize(n: &BvhNode, lo: [f32; 3], ext: [f32; 3]) -> GpuBvhNode {
-    let q = |v: f32, k: usize, up: bool| -> u32 {
-        let t = (v as f64 - lo[k] as f64) / ext[k] as f64 * Q_MAX as f64;
-        let t = if up { t.ceil() + 1.0 } else { t.floor() - 1.0 };
-        t.clamp(0.0, Q_MAX as f64) as u32
-    };
-    let mn = [q(n.bmin[0], 0, false), q(n.bmin[1], 1, false), q(n.bmin[2], 2, false)];
-    let mx = [q(n.bmax[0], 0, true), q(n.bmax[1], 1, true), q(n.bmax[2], 2, true)];
-    assert!(n.count < 8, "leaf count does not fit in 3 bits");
-    GpuBvhNode {
-        a: mn[0] | mn[1] << 16,
-        b: mn[2] | mx[0] << 16,
-        c: mx[1] | mx[2] << 16,
-        d: n.left_first | n.count << 29,
-    }
-}
-
-/// Decodes the box of a quantized node in the frame `(lo, ext)`. The shader computes the same
-/// expression (`lo + q * (ext / 65535)`), so CPU and GPU traverse identical boxes.
-pub fn decode_box(n: &GpuBvhNode, lo: [f32; 3], ext: [f32; 3]) -> Aabb {
-    let k = ext.map(|e| e * (1.0 / Q_MAX));
-    let qmin = [n.a & 0xffff, n.a >> 16, n.b & 0xffff];
-    let qmax = [n.b >> 16, n.c & 0xffff, n.c >> 16];
-    Aabb {
-        min: [0, 1, 2].map(|i| lo[i] + qmin[i] as f32 * k[i]),
-        max: [0, 1, 2].map(|i| lo[i] + qmax[i] as f32 * k[i]),
-    }
-}
-
-/// Frame `(lo, ext)` of the tree whose frame records start at `root`.
-pub fn frame_at(nodes: &[GpuBvhNode], root: usize) -> ([f32; 3], [f32; 3]) {
-    let (a, b) = (nodes[root], nodes[root + 1]);
-    (
-        [a.a, a.b, a.c].map(f32::from_bits),
-        [b.a, b.b, b.c].map(f32::from_bits),
-    )
-}
-
-#[cfg(test)]
-mod quantized_tests {
-    use super::tests::{soup, Rng};
-    use super::*;
-    use crate::intersect::{closest_triangle_brute, closest_triangle_bvh_q};
-
-    #[test]
-    fn decoded_boxes_contain_exact_boxes_and_traversal_matches_brute() {
-        for n in [1usize, 5, 300, 3000] {
-            let mut tris = soup(n, 7 + n as u64);
-            let local = build(&mut tris);
-            let gpu = encode_tree(&local, 0, 0);
-            let (lo, ext) = frame_at(&gpu, 0);
-            for (i, ln) in local.iter().enumerate() {
-                let q = decode_box(&gpu[i + 2], lo, ext);
-                for k in 0..3 {
-                    assert!(q.min[k] <= ln.bmin[k] && q.max[k] >= ln.bmax[k], "node {i} axis {k}");
-                }
-            }
-            let mut r = Rng(99 + n as u64);
-            for _ in 0..400 {
-                let o = r.vec(-7.0, 7.0);
-                let d = normalize(r.vec(-1.0, 1.0));
-                let a = closest_triangle_brute(&tris, o, d, f32::INFINITY);
-                let b = closest_triangle_bvh_q(&gpu, 0, &tris, o, d, f32::INFINITY);
-                match (a, b) {
-                    (None, None) => {}
-                    (Some((_, ta)), Some((_, tb))) => {
-                        assert!((ta - tb).abs() <= 1e-4 * (1.0 + ta), "t {ta} vs {tb}")
-                    }
-                    (x, y) => panic!("hit mismatch: brute {x:?} quantized {y:?}"),
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

@@ -34,46 +34,11 @@ struct CameraUniforms {
     _p1: u32,
 }
 
-// Quantized BVH node (glint_core::bvh::encode_tree). `a..c` hold six 16-bit fractions of the
-// tree frame's box (min.x|min.y, min.z|max.x, max.y|max.z); `d` holds the left child (interior)
-// or first triangle (leaf) in its low 29 bits and the leaf count in its top 3 bits.
 struct GpuBvhNode {
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
-}
-
-struct BvhBox {
-    mn: vec3<f32>,
-    mx: vec3<f32>,
-}
-
-// Box of node n in the frame (lo, ext) of its tree. Mirrors glint_core::bvh::decode_box.
-fn bvh_box(n: GpuBvhNode, lo: vec3<f32>, ext: vec3<f32>) -> BvhBox {
-    let k = ext * (1.0 / 65535.0);
-    let qa = vec3<f32>(f32(n.a & 0xffffu), f32(n.a >> 16u), f32(n.b & 0xffffu));
-    let qb = vec3<f32>(f32(n.b >> 16u), f32(n.c & 0xffffu), f32(n.c >> 16u));
-    return BvhBox(lo + qa * k, lo + qb * k);
-}
-
-fn bvh_count(n: GpuBvhNode) -> u32 {
-    return n.d >> 29u;
-}
-
-fn bvh_first(n: GpuBvhNode) -> u32 {
-    return n.d & 0x1fffffffu;
-}
-
-// Frame of the tree whose frame records start at `root` (its root node is at root + 2).
-fn bvh_frame_lo(root: u32) -> vec3<f32> {
-    let f = bvh_nodes[root];
-    return bitcast<vec3<f32>>(vec3<u32>(f.a, f.b, f.c));
-}
-
-fn bvh_frame_ext(root: u32) -> vec3<f32> {
-    let f = bvh_nodes[root + 1u];
-    return bitcast<vec3<f32>>(vec3<u32>(f.a, f.b, f.c));
+    bmin: vec3<f32>,
+    left_first: u32,
+    bmax: vec3<f32>,
+    count: u32,
 }
 
 struct GpuTriangle {
@@ -328,19 +293,15 @@ fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit)
     var hit = hit_in;
     let safe_d = select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
     let inv_d = 1.0 / safe_d;
-    let lo = bvh_frame_lo(root);
-    let ext = bvh_frame_ext(root);
     var stack: array<u32, TRACE_STACK_SIZE>;
     var sp = 1u;
-    stack[0] = root + 2u;
+    stack[0] = root;
     while (sp > 0u) {
         sp = sp - 1u;
         let node = bvh_nodes[stack[sp]];
-        let cnt = bvh_count(node);
-        if (cnt > 0u) {
-            let first = bvh_first(node);
-            for (var k = 0u; k < cnt; k++) {
-                let idx = first + k;
+        if (node.count > 0u) {
+            for (var k = 0u; k < node.count; k++) {
+                let idx = node.left_first + k;
                 let t = intersect_triangle(o, d, triangles[idx], hit.t);
                 if (t < hit.t) {
                     hit.t = t;
@@ -351,11 +312,11 @@ fn intersect_blas(root: u32, o: vec3<f32>, d: vec3<f32>, inst: u32, hit_in: Hit)
                 }
             }
         } else {
-            let l = bvh_first(node);
-            let lb = bvh_box(bvh_nodes[l], lo, ext);
-            let rb = bvh_box(bvh_nodes[l + 1u], lo, ext);
-            let tl = intersect_aabb(o, inv_d, lb.mn, lb.mx, hit.t);
-            let tr = intersect_aabb(o, inv_d, rb.mn, rb.mx, hit.t);
+            let l = node.left_first;
+            let ln = bvh_nodes[l];
+            let rn = bvh_nodes[l + 1u];
+            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
+            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
             // Push far first so the near child is popped first.
             if (tl <= tr) {
                 if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
@@ -377,24 +338,21 @@ fn intersect_tlas(o: vec3<f32>, d: vec3<f32>, hit_in: Hit) -> Hit {
     }
     let safe_d = select(d, vec3<f32>(1e-30), abs(d) < vec3<f32>(1e-30));
     let inv_d = 1.0 / safe_d;
-    let root = u32(aux[0].x);
-    let lo = bvh_frame_lo(root);
-    let ext = bvh_frame_ext(root);
     var stack: array<u32, TRACE_STACK_SIZE>;
     var sp = 1u;
-    stack[0] = root + 2u;
+    stack[0] = u32(aux[0].x);
     while (sp > 0u) {
         sp = sp - 1u;
         let node = bvh_nodes[stack[sp]];
-        if (bvh_count(node) > 0u) {
-            let inst = bvh_first(node);
+        if (node.count > 0u) {
+            let inst = node.left_first;
             hit = intersect_blas(inst_root(inst), inst_to_local_point(inst, o), inst_to_local_dir(inst, d), inst, hit);
         } else {
-            let l = bvh_first(node);
-            let lb = bvh_box(bvh_nodes[l], lo, ext);
-            let rb = bvh_box(bvh_nodes[l + 1u], lo, ext);
-            let tl = intersect_aabb(o, inv_d, lb.mn, lb.mx, hit.t);
-            let tr = intersect_aabb(o, inv_d, rb.mn, rb.mx, hit.t);
+            let l = node.left_first;
+            let ln = bvh_nodes[l];
+            let rn = bvh_nodes[l + 1u];
+            let tl = intersect_aabb(o, inv_d, ln.bmin, ln.bmax, hit.t);
+            let tr = intersect_aabb(o, inv_d, rn.bmin, rn.bmax, hit.t);
             if (tl <= tr) {
                 if (tr < T_MAX) { stack[sp] = l + 1u; sp = sp + 1u; }
                 if (tl < T_MAX) { stack[sp] = l; sp = sp + 1u; }

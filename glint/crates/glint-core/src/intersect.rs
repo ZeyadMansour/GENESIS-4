@@ -3,7 +3,6 @@
 //! BVH validation and as the oracle for GPU tests.
 
 use crate::{
-    bvh::BvhNode,
     gpu_types::GpuBvhNode,
     math::*,
     scene::{Sphere, Triangle},
@@ -90,7 +89,7 @@ pub fn closest_triangle_brute(
 
 /// Closest triangle hit via BVH traversal (near child first).
 pub fn closest_triangle_bvh(
-    nodes: &[BvhNode],
+    nodes: &[GpuBvhNode],
     tris: &[Triangle],
     o: Vec3,
     d: Vec3,
@@ -126,52 +125,6 @@ pub fn closest_triangle_bvh(
                 }
                 (Some(_), None) => stack.push(l),
                 (None, Some(_)) => stack.push(r),
-                (None, None) => {}
-            }
-        }
-    }
-    best
-}
-
-/// Closest triangle hit via the quantized tree whose frame records start at `root`. Boxes are
-/// decoded exactly as the shader decodes them (`bvh::decode_box`).
-pub fn closest_triangle_bvh_q(
-    nodes: &[GpuBvhNode],
-    root: usize,
-    tris: &[Triangle],
-    o: Vec3,
-    d: Vec3,
-    tmax: f32,
-) -> Option<(usize, f32)> {
-    let (lo, ext) = crate::bvh::frame_at(nodes, root);
-    let inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
-    let mut best: Option<(usize, f32)> = None;
-    let mut stack = vec![root + 2];
-    while let Some(i) = stack.pop() {
-        let n = nodes[i];
-        let limit = best.map_or(tmax, |b| b.1);
-        let cnt = n.count();
-        if cnt > 0 {
-            let first = n.first();
-            for k in first..first + cnt {
-                if let Some(t) = ray_triangle(o, d, &tris[k as usize], best.map_or(tmax, |b| b.1)) {
-                    best = Some((k as usize, t));
-                }
-            }
-        } else {
-            let l = n.first() as usize;
-            let bl = crate::bvh::decode_box(&nodes[l], lo, ext);
-            let br = crate::bvh::decode_box(&nodes[l + 1], lo, ext);
-            let tl = ray_aabb(o, inv, bl.min, bl.max, limit);
-            let tr = ray_aabb(o, inv, br.min, br.max, limit);
-            match (tl, tr) {
-                (Some(a), Some(b)) => {
-                    let (near, far) = if a <= b { (l, l + 1) } else { (l + 1, l) };
-                    stack.push(far);
-                    stack.push(near);
-                }
-                (Some(_), None) => stack.push(l),
-                (None, Some(_)) => stack.push(l + 1),
                 (None, None) => {}
             }
         }
