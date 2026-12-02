@@ -113,7 +113,10 @@ mod web {
 
     /// Options for `mode` (0 full, 1 preview, 2 ray-traced) and tile (0 = browser default).
     fn mode_options(mode: u32, tile: u32) -> Result<PathTracerOptions, JsError> {
-        let base = match mode {
+        // Bit 4 (value 16) asks for GPU ray counting, which needs the megakernel.
+        let count_rays = mode & 16 != 0;
+        let kind = mode & !16;
+        let base = match kind {
             0 => PathTracerOptions::default(),
             1 => PathTracerOptions::preview(),
             2 => PathTracerOptions::ray_traced(),
@@ -127,7 +130,13 @@ mod web {
                 ));
             }
         };
+        if count_rays && base.wavefront {
+            return Err(JsError::new(
+                "ray counting needs the megakernel, not mode 3",
+            ));
+        }
         Ok(PathTracerOptions {
+            count_rays,
             tile_size: if tile == 0 { BROWSER_TILE_PX } else { tile },
             ..base
         })
@@ -374,6 +383,19 @@ mod web {
                 (sum[1] / n) as f32,
                 (sum[2] / n) as f32,
             ])
+        }
+
+        /// Zero the GPU ray counters (only for engines created with counting, mode + 16).
+        #[wasm_bindgen(js_name = clearRayCounts)]
+        pub fn clear_ray_counts(&self) {
+            self.renderer.clear_ray_counts(&self.ctx);
+        }
+
+        /// Scene intersection queries since `clearRayCounts` (counting engines only).
+        #[wasm_bindgen(js_name = rayCount)]
+        pub async fn ray_count(&self) -> Result<f64, JsError> {
+            let n = self.renderer.ray_count(&self.ctx).await.map_err(js_err)?;
+            Ok(n as f64)
         }
 
         /// Time one sample pass by pass: wavefront passes in mode 3, one pass per
