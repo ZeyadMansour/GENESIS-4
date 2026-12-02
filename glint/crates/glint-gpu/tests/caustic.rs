@@ -57,7 +57,7 @@ fn render(ctx: &GpuContext, seed: u32, spp: u32, opts: &PathTracerOptions) -> (V
             height: W as u32,
             seed,
         },
-        opts.clone(),
+        *opts,
     ))
     .unwrap();
     let t0 = Instant::now();
