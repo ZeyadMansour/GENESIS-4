@@ -157,11 +157,32 @@ enough that the remaining gap may come from the sampler, not the walk: the brute
 uniform hemisphere sampling, which is much worse than cosine-weighted sampling, so the comparison in the
 renderer may tip the other way. That comparison is next.
 
+## Equal-time against cosine-weighted BSDF sampling
+
+The renderer samples the BSDF cosine-weighted, so this is the baseline that matters for M6. It is
+implemented at the floor point (`brute_cosine_estimate`): the Lambertian weight reduces to albedo times
+transmittance times radiance on a hit. Same scene and albedo; 1M samples for the baseline, 100k for the
+biased estimator.
+
+| Estimator | Mean | Var/sample | Time/sample | var · t | Baseline var·t ÷ this |
+|---|---|---|---|---|---|
+| Cosine-weighted brute force (renderer baseline) | 0.8859 ± 0.0063 | 39.6 | 0.090 µs | 3.6e-6 | 1 |
+| Biased SMS, angle-difference, M=64, production walk | 0.8812 | 0.0083 | 1510 µs | 1.3e-5 | 0.28 |
+
+Reference mean from the uniform brute force (5M samples): 0.8903. The cosine baseline agrees within 1σ.
+
+**Result.** Against the renderer's own sampling, biased SMS at M=64 is about 3.5× less efficient at equal
+time. Its variance per sample is about 4,800× lower, but each sample costs about 17,000× more, so the cost
+dominates. On this scene the manifold estimator does not beat the renderer's baseline. M6's acceptance
+criterion (measurable equal-time variance reduction over baseline on the glass-and-water caustic) is not
+met by these experiments.
+
 ## Next steps
 
-- Re-measure against the renderer's cosine-weighted BSDF sampling, not uniform hemisphere sampling.
-  This is the baseline that matters for M6.
-- If the biased estimator still loses there, reduce walk cost further (the Jacobian dominates).
+- Decide with the user whether to continue (further walk-cost reduction, GPU port) or record M6 as a
+  negative result. The remaining gap is about 3.5× and is set by walk cost, not by bias or variance.
+- Walk cost: the Jacobian dominates (4 constraint evaluations per iteration, several iterations per walk).
+  An analytic Jacobian is the main lever left.
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
