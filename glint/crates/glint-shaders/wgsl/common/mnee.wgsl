@@ -33,6 +33,7 @@ const MNEE_MAX_CHAINS: u32 = 4u;
 const MNEE_G_BRACKET: f32 = 1.0; // |g| below this <=> the ray points within 90° of y
 const MNEE_INVALID: f32 = 10.0;
 const MNEE_ROOT_TOL: f32 = 3e-6;
+const MNEE_PHI_RES: f32 = 2e-6;
 
 struct MneeChain {
     ok: bool,
@@ -185,7 +186,10 @@ fn mnee_refine(x1: vec3<f32>, y: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, pl: 
             side = 1;
         }
     }
-    if (abs(fm) > MNEE_ROOT_TOL) {
+    // Accept on a small residual, or once the bracket is down to f32 angular resolution: where g
+    // is steep (outer arc) the residual at the nearest representable angle can exceed the
+    // tolerance although the root is resolved.
+    if (abs(fm) > MNEE_ROOT_TOL && abs(b - a) > MNEE_PHI_RES) {
         return MNEE_INVALID;
     }
     return m;
