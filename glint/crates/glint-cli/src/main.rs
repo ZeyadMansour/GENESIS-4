@@ -26,7 +26,7 @@ use glint_gpu::{
 
 const USAGE: &str = "usage: glint <info|selftest|hello|render|compare|scene-dump> [options]\n\
   render:   --scene cornell|furnace|furnace-0.5|furnace-inside (default cornell)\n\
-            --width W --height H --spp N --bounces N --tile T --brute --no-nee --wavefront\n\
+            --width W --height H --spp N --bounces N --tile T --brute --no-nee --wavefront --mnee --guiding\n\
             --gltf FILE (glTF scene, framed with an overhead light; --light L --env E)\n\
             --tonemap clamp|aces\n\
             --hdri FILE.hdr (equirectangular environment, importance sampled) | --sky\n\
@@ -345,6 +345,9 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
                 wavefront: args.has("--wavefront"),
                 spectral: args.has("--spectral"),
                 count_rays: args.has("--count-rays"),
+                // M6: manifold NEE and path guiding (megakernel; off by default).
+                mnee: args.has("--mnee"),
+                guiding: args.has("--guiding"),
                 // --no-mips samples only level 0, for isolating mip selection in comparisons.
                 mipmaps: !args.has("--no-mips"),
                 tile_size: args.get("--tile", glint_core::settings::DEFAULT_TILE_SIZE_PX)?,

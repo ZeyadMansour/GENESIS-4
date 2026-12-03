@@ -111,11 +111,14 @@ mod web {
         })
     }
 
-    /// Options for `mode` (0 full, 1 preview, 2 ray-traced) and tile (0 = browser default).
+    /// Options for `mode` (0 full, 1 preview, 2 ray-traced, 3 wavefront) and tile (0 = browser
+    /// default). Flag bits: 16 GPU ray counting (megakernel), 32 manifold NEE (M6), 64 path
+    /// guiding (M6; both megakernel only).
     fn mode_options(mode: u32, tile: u32) -> Result<PathTracerOptions, JsError> {
-        // Bit 4 (value 16) asks for GPU ray counting, which needs the megakernel.
         let count_rays = mode & 16 != 0;
-        let kind = mode & !16;
+        let mnee = mode & 32 != 0;
+        let guiding = mode & 64 != 0;
+        let kind = mode & 15;
         let base = match kind {
             0 => PathTracerOptions::default(),
             1 => PathTracerOptions::preview(),
@@ -130,13 +133,15 @@ mod web {
                 ));
             }
         };
-        if count_rays && base.wavefront {
+        if (count_rays || mnee || guiding) && base.wavefront {
             return Err(JsError::new(
-                "ray counting needs the megakernel, not mode 3",
+                "ray counting, manifold NEE and guiding need the megakernel, not mode 3",
             ));
         }
         Ok(PathTracerOptions {
             count_rays,
+            mnee,
+            guiding,
             tile_size: if tile == 0 { BROWSER_TILE_PX } else { tile },
             ..base
         })
@@ -196,7 +201,8 @@ mod web {
         }
 
         /// Like `createGltf`, with an explicit mode and tile size. `mode`: 0 full,
-        /// 1 preview (two bounces), 2 ray-traced (one bounce, direct light only).
+        /// 1 preview (two bounces), 2 ray-traced (one bounce, direct light only), plus
+        /// flag bits 32 (manifold NEE) and 64 (path guiding), both megakernel only.
         /// `tile`: tile edge in pixels; 0 keeps the default.
         #[wasm_bindgen(js_name = createGltfMode)]
         pub async fn create_gltf_mode(
@@ -208,7 +214,9 @@ mod web {
             lengths: Vec<u32>,
             data: Vec<u8>,
         ) -> Result<GlintWeb, JsError> {
-            let base = match mode {
+            let mnee = mode & 32 != 0;
+            let guiding = mode & 64 != 0;
+            let base = match mode & 15 {
                 0 => PathTracerOptions::default(),
                 1 => PathTracerOptions::preview(),
                 2 => PathTracerOptions::ray_traced(),
@@ -220,6 +228,8 @@ mod web {
             };
             let base = PathTracerOptions {
                 tile_size: if tile == 0 { BROWSER_TILE_PX } else { tile },
+                mnee,
+                guiding,
                 ..base
             };
             let mut g = load_gltf(&json, names, lengths, data)?;
