@@ -1400,4 +1400,103 @@ mod checks {
             (vc * t_c) / (vm * t_m)
         );
     }
+
+    /// Broyden walk: the Jacobian is computed once by forward differences, then updated with rank-one
+    /// secant corrections each accepted step (one constraint evaluation per iteration, plus the line
+    /// search). Experimental, for the walk-cost comparison.
+    pub fn walk_broyden(
+        f: ConstraintFn,
+        x1: V3,
+        y: V3,
+        seed: [V3; 2],
+        max_iters: usize,
+    ) -> Option<[V3; 2]> {
+        let residual = |c: [f64; 4]| c.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
+        let mut c = f(x1, x[0], x[1], y);
+        let mut jac = jacobian_forward(f, x1, x, y)?;
+        for _ in 0..max_iters {
+            let res = residual(c);
+            if !res.is_finite() {
+                return None;
+            }
+            if res < NEWTON_TOL {
+                return valid_chain(x1, x, y).then_some(x);
+            }
+            let delta = solve4(jac, [-c[0], -c[1], -c[2], -c[3]])?;
+            let mut accepted = None;
+            let mut alpha = 1.0;
+            for _ in 0..NEWTON_BACKTRACKS {
+                let trial = step_along(x, delta, alpha);
+                let c_new = f(x1, trial[0], trial[1], y);
+                if residual(c_new).is_finite() && residual(c_new) < res {
+                    accepted = Some((trial, c_new, alpha));
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            let (x_new, c_new, a) = accepted?;
+            // Broyden update: J += ((Δc − J Δq) Δqᵀ) / (ΔqᵀΔq), with Δq = a·delta.
+            let dq = [a * delta[0], a * delta[1], a * delta[2], a * delta[3]];
+            let dc = [
+                c_new[0] - c[0],
+                c_new[1] - c[1],
+                c_new[2] - c[2],
+                c_new[3] - c[3],
+            ];
+            let dq2: f64 = dq.iter().map(|v| v * v).sum();
+            if dq2 > 0.0 {
+                for r in 0..4 {
+                    let jdq: f64 = (0..4).map(|k| jac[r][k] * dq[k]).sum();
+                    let err = dc[r] - jdq;
+                    for k in 0..4 {
+                        jac[r][k] += err * dq[k] / dq2;
+                    }
+                }
+            }
+            x = x_new;
+            c = c_new;
+        }
+        None
+    }
+
+    /// Success and cost: forward Newton (cap 10) against the Broyden walk, angle-difference constraint.
+    #[test]
+    #[ignore]
+    fn walk_cost_broyden_vs_newton() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 50_000usize;
+        let mut rng = Rng::new(21);
+        let mut cases = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let seed = sample_seed(&mut rng, x1, y);
+            cases.push((y, seed));
+        }
+        for cap in [10usize, 20] {
+            let t0 = Instant::now();
+            let nok = cases
+                .iter()
+                .filter(|(y, seed)| walk_fwd(constraint_angle, x1, *y, *seed, cap).is_some())
+                .count();
+            let tn = t0.elapsed().as_secs_f64() / n as f64;
+            let t0 = Instant::now();
+            let bok = cases
+                .iter()
+                .filter(|(y, seed)| walk_broyden(constraint_angle, x1, *y, *seed, cap).is_some())
+                .count();
+            let tb = t0.elapsed().as_secs_f64() / n as f64;
+            eprintln!(
+                "cap {cap:>2}: newton-fwd {:.2}% {:.2} µs ({:.4}/µs) | broyden {:.2}% {:.2} µs ({:.4}/µs)",
+                100.0 * nok as f64 / n as f64,
+                tn * 1e6,
+                (nok as f64 / n as f64) / (tn * 1e6),
+                100.0 * bok as f64 / n as f64,
+                tb * 1e6,
+                (bok as f64 / n as f64) / (tb * 1e6)
+            );
+        }
+    }
 }

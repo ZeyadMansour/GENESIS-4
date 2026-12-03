@@ -177,12 +177,21 @@ dominates. On this scene the manifold estimator does not beat the renderer's bas
 criterion (measurable equal-time variance reduction over baseline on the glass-and-water caustic) is not
 met by these experiments.
 
+## Walk-cost levers tried after the cosine comparison
+
+- **Broyden updates** (Jacobian once, then rank-one secant updates per step): success 0% at cap 10 and
+  0.5% at cap 20, against about 9–11% for forward Newton. The updates are applied in tangent coordinates
+  that change between iterations, which likely breaks the secant model. Rejected.
+- **Analytic Jacobian**: not implemented. Counting constraint evaluations per iteration (forward Jacobian
+  4, residual 1, line search at least 1), removing the Jacobian's 4 would give at most about 1.7× per walk.
+  The gap to the cosine baseline is about 3.5×, so the analytic Jacobian cannot close it on its own.
+
 ## Next steps
 
-- Decide with the user whether to continue (further walk-cost reduction, GPU port) or record M6 as a
-  negative result. The remaining gap is about 3.5× and is set by walk cost, not by bias or variance.
-- Walk cost: the Jacobian dominates (4 constraint evaluations per iteration, several iterations per walk).
-  An analytic Jacobian is the main lever left.
+- The remaining gap (about 3.5× at M=64) is set by walk cost per light sample, and the walk levers
+  tried so far do not close it. Recording M6 as a negative result on this scene is the honest reading of
+  the measurements. The alternative is a substantially different sampler or a GPU implementation, which
+  would need a new decision.
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
