@@ -112,7 +112,7 @@ runBtn.addEventListener('click', async () => {
 
 copyBtn.addEventListener('click', async () => {
   const text = [
-    `Glint phone benchmark v2, ${SCENE}, ${canvas.width}x${canvas.height} px, runs >= ${TARGET_RUN_MS} ms, median of ${RUNS}`,
+    `Glint phone benchmark v3 (MNEE cut-off 2), ${SCENE}, ${canvas.width}x${canvas.height} px, runs >= ${TARGET_RUN_MS} ms, median of ${RUNS}`,
     deviceEl.textContent ?? '',
     ...results.map((r) => `${r.label}: ${r.msPerSample.toFixed(3)} ms/sample, ${r.mpxSppPerS.toFixed(1)} Mpx·spp/s, ${r.sppPerRun} spp/run, runs ${r.runMs.map((x) => x.toFixed(0)).join('/')} ms`),
   ].join('\n');
