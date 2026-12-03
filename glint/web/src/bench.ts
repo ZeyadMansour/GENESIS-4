@@ -10,9 +10,11 @@ const MODES: { label: string; mode: number }[] = [
   { label: 'Path guiding', mode: 64 },
   { label: 'Manifold NEE + guiding', mode: 96 },
 ];
-const SPP_PER_RUN = 8;
-const RUNS = 5;
-const WARMUP_MS = 1000;
+// ?quick=1 runs one mode with two samples per run, for checking the page itself.
+const QUICK = new URLSearchParams(location.search).has('quick');
+const SPP_PER_RUN = QUICK ? 2 : 8;
+const RUNS = QUICK ? 2 : 5;
+const WARMUP_MS = QUICK ? 0 : 1000;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('view');
@@ -82,7 +84,7 @@ runBtn.addEventListener('click', async () => {
   try {
     if (!('gpu' in navigator)) throw new Error('WebGPU is not available in this browser.');
     await init();
-    for (const m of MODES) {
+    for (const m of QUICK ? MODES.slice(0, 1) : MODES) {
       statusEl.textContent = `Running: ${m.label}…`;
       await sleep(0);
       results.push(await benchMode(m.label, m.mode));
