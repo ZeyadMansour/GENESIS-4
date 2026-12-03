@@ -383,7 +383,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         continue;
                     }
                     let jac = mnee_jacobian(p, w1, sc.xyz, sc.w, smat.ior, y, nl);
-                    if (jac <= 0.0) {
+                    if (!mnee_in_domain(jac)) {
                         continue;
                     }
                     let tr = mnee_transmittance(w1, ch, sc.xyz, sc.w, smat.ior);

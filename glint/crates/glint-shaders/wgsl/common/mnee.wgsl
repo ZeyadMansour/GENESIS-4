@@ -34,6 +34,11 @@ const MNEE_G_BRACKET: f32 = 1.0; // |g| below this <=> the ray points within 90�
 const MNEE_INVALID: f32 = 10.0;
 const MNEE_ROOT_TOL: f32 = 3e-6;
 const MNEE_PHI_RES: f32 = 2e-6;
+// MNEE's share of path space: chains with dω1/dA_y · light_area below this. Chains closer to a
+// caustic fold (where dω1/dA_y diverges and root pairs merge) belong to BSDF sampling alone.
+// Both strategies evaluate this on the chain itself, so the partition never depends on whether
+// two f32 solver runs agree about a near-degenerate root pair.
+const MNEE_JAC_MAX: f32 = 1.0;
 // Bisection steps locating the silhouette edge of an invalid end sample (step / 2^n).
 const MNEE_EDGE_ITERS: u32 = 12u;
 
@@ -457,12 +462,17 @@ fn mnee_transmittance(w1: vec3<f32>, ch: MneeChain, c: vec3<f32>, r: f32, ior: f
     return (1.0 - f2) * (1.0 - f3);
 }
 
+// Whether a chain with Jacobian dω1/dA_y = jac is in MNEE's share of path space.
+fn mnee_in_domain(jac: f32) -> bool {
+    return jac > 0.0 && jac * params.light_area < MNEE_JAC_MAX;
+}
+
 // MIS weight for a BSDF-sampled path x1 -> (entry x2_hit, exit) of sphere si -> emitter at y
 // (light-plane normal nl). pb_dir is the density of the direction sampled at x1. Returns the
-// power-heuristic weight against MNEE if the solver finds this chain for (x1, y), else 1.
-// "Finds" compares in-plane angles with a tolerance of a quarter bracket step, so f32 root error
-// near caustic folds cannot make a chain count for both strategies; the densities are evaluated
-// on the path itself.
+// power-heuristic weight against MNEE if the chain is in MNEE's domain (mnee_in_domain), else 1.
+// Everything is evaluated on the path itself: no re-solve, so the two strategies partition path
+// space exactly as long as the MNEE solver finds every in-domain chain.
+
 fn mnee_bsdf_weight(x1: vec3<f32>, pb_dir: f32, x2_hit: vec3<f32>, si: u32, y: vec3<f32>, nl: vec3<f32>) -> f32 {
     let sc = aux[1u + 2u * si];
     let smat = materials[u32(aux[2u + 2u * si].x)];
@@ -471,24 +481,12 @@ fn mnee_bsdf_weight(x1: vec3<f32>, pb_dir: f32, x2_hit: vec3<f32>, si: u32, y: v
         return 1.0;
     }
     let w_hit = normalize(x2_hit - x1);
-    let phi_hit = atan2(dot(w_hit, pl.e2), dot(w_hit, pl.e1));
-    let tol = 0.25 * 2.0 * pl.phi_max / f32(MNEE_SAMPLES);
-    let roots = mnee_solve(x1, y, sc.xyz, sc.w, smat.ior, pl);
-    var found = false;
-    for (var k = 0u; k < roots.n; k++) {
-        if (abs(roots.phi[k] - phi_hit) < tol) {
-            found = true;
-        }
-    }
-    if (!found) {
-        return 1.0;
-    }
     let ch = mnee_trace(x1, w_hit, sc.xyz, sc.w, smat.ior);
     if (!ch.ok) {
         return 1.0;
     }
     let jac = mnee_jacobian(x1, w_hit, sc.xyz, sc.w, smat.ior, y, nl);
-    if (jac <= 0.0) {
+    if (!mnee_in_domain(jac)) {
         return 1.0;
     }
     let p_m = (1.0 / params.light_area) / jac;
