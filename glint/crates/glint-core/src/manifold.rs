@@ -375,10 +375,9 @@ pub fn mnee_biased_estimate(rng: &mut Rng, x1: V3, albedo: f64, budget: u32) -> 
     let mut unique: Vec<[V3; 2]> = Vec::new();
     for _ in 0..budget {
         let seed = sample_seed(rng, x1, y);
-        if let Some(r) = walk(x1, y, seed) {
-            if !unique.iter().any(|&s| same_solution(r, s)) {
-                unique.push(r);
-            }
+        if let Some(r) = walk(x1, y, seed).filter(|&r| !unique.iter().any(|&s| same_solution(r, s)))
+        {
+            unique.push(r);
         }
     }
 
