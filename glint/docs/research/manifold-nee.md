@@ -71,6 +71,7 @@ already close to zero. Leaving them to BSDF sampling is not free. Measured with 
 | Check | Result |
 |---|---|
 | GPU roots vs f64 replica (14 fixed light points, floor point (0.3, 0, 0.1)) | identical root sets (2,2,2,2,2,2,2,2,0,2,2,2,2,2 roots) |
+| Same 14 light points at four floor points (0.3, 0.1), (0.1, −0.05), (−0.25, 0.2), (0.35, −0.2) | GPU root-count code equals the f64 replica's and the f32 replica's exactly at all four (per-point codes 4769846, 2391484, 4782896, 1062936); covers counts 0, 1 and 2 |
 | Mean roots per light sample, same point | GPU 1.853, f64 replica 1.837 (1.276 before silhouette recovery) |
 | Jacobian vs f64 central finite differences, 4 roots | agree to 5 significant digits (e.g. 1.31966 / 1.31966, 0.61238 / 0.61238) |
 | Unbiasedness, ROI mean, 16 × 512 spp chunks | baseline 0.54666 ± 0.00086; MNEE 0.54701 ± 0.00090 (difference +0.3σ) |
