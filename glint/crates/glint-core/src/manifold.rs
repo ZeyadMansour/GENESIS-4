@@ -1499,4 +1499,121 @@ mod checks {
             );
         }
     }
+
+    /// Table-seeded biased SMS: solutions are precomputed for a grid of light points, and each light
+    /// sample's walks are seeded from the solutions of its nearest grid point. Experimental.
+    /// Returns the estimate; `table[g]` holds the unique solutions found at grid point `g`.
+    const TABLE_GRID: usize = 9;
+
+    fn light_grid_index(y: V3) -> usize {
+        let to_cell = |v: f64| {
+            let t = ((v / LIGHT_HALF) * 0.5 + 0.5).clamp(0.0, 1.0);
+            ((t * (TABLE_GRID - 1) as f64).round() as usize).min(TABLE_GRID - 1)
+        };
+        to_cell(y[2]) * TABLE_GRID + to_cell(y[0])
+    }
+
+    fn light_grid_point(g: usize) -> V3 {
+        let cell = |i: usize| (i as f64 / (TABLE_GRID - 1) as f64 * 2.0 - 1.0) * LIGHT_HALF;
+        [cell(g % TABLE_GRID), LIGHT_Y, cell(g / TABLE_GRID)]
+    }
+
+    fn build_table(rng: &mut Rng, x1: V3, walks_per_point: usize) -> Vec<Vec<[V3; 2]>> {
+        (0..TABLE_GRID * TABLE_GRID)
+            .map(|g| {
+                let y = light_grid_point(g);
+                let mut unique: Vec<[V3; 2]> = Vec::new();
+                for _ in 0..walks_per_point {
+                    let seed = sample_seed(rng, x1, y);
+                    let found = walk_fwd(constraint_angle, x1, y, seed, WALK_MAX_ITERS);
+                    if let Some(r) = found.filter(|&r| !unique.iter().any(|&u| same_solution(r, u)))
+                    {
+                        unique.push(r);
+                    }
+                }
+                unique
+            })
+            .collect()
+    }
+
+    fn mnee_table_estimate(
+        rng: &mut Rng,
+        x1: V3,
+        albedo: f64,
+        budget: u32,
+        table: &[Vec<[V3; 2]>],
+    ) -> f64 {
+        let u = rng.next_f64() * 2.0 - 1.0;
+        let v = rng.next_f64() * 2.0 - 1.0;
+        let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+        let seeds = &table[light_grid_index(y)];
+        if seeds.is_empty() {
+            return 0.0;
+        }
+        let mut unique: Vec<[V3; 2]> = Vec::new();
+        for k in 0..budget as usize {
+            let seed = seeds[k % seeds.len()];
+            let found = walk_fwd(constraint_angle, x1, y, seed, WALK_MAX_ITERS);
+            if let Some(r) = found.filter(|&r| !unique.iter().any(|&q| same_solution(r, q))) {
+                unique.push(r);
+            }
+        }
+        let mut result = 0.0;
+        for &sol in &unique {
+            let Some(g) = generalized_geometry(x1, sol, y) else {
+                continue;
+            };
+            result += albedo / std::f64::consts::PI
+                * transmittance(x1, sol)
+                * g
+                * LIGHT_RADIANCE
+                * light_area();
+        }
+        result
+    }
+
+    /// Table-seeded versus fresh-seeded biased SMS at M=16 and M=64: mean, cost per sample, and the
+    /// table build time, against the reference mean 0.89026.
+    #[test]
+    #[ignore]
+    fn table_seeded_vs_fresh_seeded() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let albedo = 0.8;
+        let n = 50_000usize;
+        let mut rng = Rng::new(41);
+        let t0 = Instant::now();
+        let table = build_table(&mut rng, x1, 300);
+        let t_table = t0.elapsed().as_secs_f64();
+        let filled = table.iter().filter(|t| !t.is_empty()).count();
+        let total_sols: usize = table.iter().map(|t| t.len()).sum();
+        eprintln!(
+            "table: build {t_table:.2} s | grid points with solutions {filled}/{} | solutions {total_sols}",
+            table.len()
+        );
+        for budget in [16u32, 64] {
+            let mut rng = Rng::new(43 + u64::from(budget));
+            let t0 = Instant::now();
+            let tab: Vec<f64> = (0..n)
+                .map(|_| mnee_table_estimate(&mut rng, x1, albedo, budget, &table))
+                .collect();
+            let t_tab = t0.elapsed().as_secs_f64() / n as f64;
+            let (mt, vt) = stats(&tab);
+            let mut rng = Rng::new(43 + u64::from(budget));
+            let t0 = Instant::now();
+            let fresh: Vec<f64> = (0..n)
+                .map(|_| mnee_biased_with(constraint_angle, &mut rng, x1, albedo, budget))
+                .collect();
+            let t_fr = t0.elapsed().as_secs_f64() / n as f64;
+            let (mf, vf) = stats(&fresh);
+            eprintln!(
+                "M={budget:>2} table-seeded: mean {mt:.5} (bias {:+.5}) var {vt:.4} t {:.1} µs var·t {:.3e} | fresh: mean {mf:.5} (bias {:+.5}) var {vf:.4} t {:.1} µs var·t {:.3e}",
+                mt - 0.89026,
+                t_tab * 1e6,
+                vt * t_tab,
+                mf - 0.89026,
+                t_fr * 1e6,
+                vf * t_fr
+            );
+        }
+    }
 }
