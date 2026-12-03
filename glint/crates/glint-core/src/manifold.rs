@@ -369,6 +369,314 @@ pub fn walk_fwd(
     None
 }
 
+/// Straight-line seed (Hanika et al. 2015): where the segment from `x1` to the light point `y`
+/// enters and leaves the sphere. Returns None if the segment misses the sphere.
+pub fn straight_line_seed(x1: V3, y: V3) -> Option<[V3; 2]> {
+    let d = norm(sub(y, x1));
+    let x2 = ray_sphere(x1, d, false)?;
+    let x3 = ray_sphere(x2, d, true)?;
+    Some([x2, x3])
+}
+
+/// Manifold NEE with one walk per light sample from the straight-line seed (Hanika et al. 2015),
+/// using the angle-difference constraint. Contributes the found chain, or zero if the segment misses
+/// the sphere or the walk fails (energy loss, measured in the tests).
+pub fn mnee_straight_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let u = rng.next_f64() * 2.0 - 1.0;
+    let v = rng.next_f64() * 2.0 - 1.0;
+    let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+    let Some(seed) = straight_line_seed(x1, y) else {
+        return 0.0;
+    };
+    let Some(s) = walk_fwd(constraint_angle, x1, y, seed, WALK_MAX_ITERS) else {
+        return 0.0;
+    };
+    let Some(g) = generalized_geometry(x1, s, y) else {
+        return 0.0;
+    };
+    albedo / std::f64::consts::PI * transmittance(x1, s) * g * LIGHT_RADIANCE * light_area()
+}
+
+/// Number of bracketing samples across the visible arc in the planar chain solver.
+pub const PLANAR_SAMPLES: usize = 32;
+/// Bounded refinement iterations per bracket in the planar chain solver.
+pub const PLANAR_REFINE_ITERS: usize = 30;
+/// Maximum number of chains returned per light point.
+pub const PLANAR_MAX_CHAINS: usize = 4;
+
+/// Trace the planar chain that leaves `x1` in direction `w`: entry, refraction, exit, refraction.
+/// Returns (x2, x3, outgoing direction), or None if the ray misses the sphere or totally reflects.
+pub fn trace_chain(x1: V3, w: V3) -> Option<(V3, V3, V3)> {
+    let x2 = ray_sphere(x1, w, false)?;
+    let d2 = refract(w, sphere_normal(x2), 1.0 / IOR_WATER)?;
+    let x3 = ray_sphere(x2, d2, true)?;
+    let d3 = refract(d2, mul(sphere_normal(x3), -1.0), IOR_WATER)?;
+    Some((x2, x3, d3))
+}
+
+/// All refractive chains x1 → x2 → x3 → y through the sphere, found by symmetry reduction.
+/// Snell's law at a sphere keeps a ray in its plane of incidence, which contains the centre, so
+/// every chain lies in the plane through x1, y and the centre. The chain is then a function of one
+/// angle φ (the direction from x1 within that plane), and the chains are the roots of the signed
+/// in-plane angle g(φ) between the outgoing ray and the direction to y. Roots are bracketed on
+/// `PLANAR_SAMPLES` samples of the visible arc and refined by bounded bisection.
+pub fn planar_chains(x1: V3, y: V3) -> Vec<[V3; 2]> {
+    let mut out = Vec::new();
+    let to_c = sub(SPHERE_C, x1);
+    let dist = len(to_c);
+    if dist <= SPHERE_R {
+        return out;
+    }
+    let e1 = norm(to_c);
+    let to_y = sub(y, x1);
+    let perp = sub(to_y, mul(e1, dot(to_y, e1)));
+    if len(perp) < 1e-12 {
+        return out; // x1, centre and y collinear: degenerate plane, left to BSDF sampling
+    }
+    let e2 = norm(perp);
+    let normal = cross(e1, e2);
+    let phi_max = (SPHERE_R / dist).asin() * (1.0 - 1e-9);
+    let dir = |phi: f64| add(mul(e1, phi.cos()), mul(e2, phi.sin()));
+    let g = |phi: f64| -> Option<f64> {
+        let (_, x3, d3) = trace_chain(x1, dir(phi))?;
+        let to = norm(sub(y, x3));
+        Some(dot(cross(d3, to), normal).atan2(dot(d3, to)))
+    };
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    // Bisection on a sign-changing bracket; pushes the chain if it is physically valid.
+    let refine = |a0: f64, b0: f64, out: &mut Vec<[V3; 2]>| {
+        if out.len() >= PLANAR_MAX_CHAINS {
+            return;
+        }
+        let (mut a, mut b) = (a0, b0);
+        let Some(mut fa) = g(a) else { return };
+        for _ in 0..PLANAR_REFINE_ITERS {
+            let m = 0.5 * (a + b);
+            let Some(fm) = g(m) else { return };
+            if fm.signum() == fa.signum() {
+                a = m;
+                fa = fm;
+            } else {
+                b = m;
+            }
+        }
+        let traced = trace_chain(x1, dir(0.5 * (a + b)))
+            .filter(|&(x2, x3, _)| valid_chain(x1, [x2, x3], y) || chain_reaches(x1, [x2, x3], y));
+        if let Some((x2, x3, _)) = traced {
+            out.push([x2, x3]);
+        }
+    };
+    let phis: Vec<f64> = (0..=PLANAR_SAMPLES)
+        .map(|k| -phi_max + 2.0 * phi_max * k as f64 / PLANAR_SAMPLES as f64)
+        .collect();
+    let gs: Vec<Option<f64>> = phis.iter().map(|&p| g(p)).collect();
+    for k in 0..PLANAR_SAMPLES {
+        let (Some(ga), Some(gb)) = (gs[k], gs[k + 1]) else {
+            continue;
+        };
+        if ga.abs() >= half_pi || gb.abs() >= half_pi {
+            continue;
+        }
+        if ga.signum() != gb.signum() {
+            refine(phis[k], phis[k + 1], &mut out);
+            continue;
+        }
+        // Same sign at both ends. A merging root pair (caustic fold) shows up as a local extremum of
+        // g pointing towards zero; find it by ternary search on the neighbouring intervals and split.
+        let s = ga.signum();
+        let lo = if k > 0 { k - 1 } else { k };
+        let hi = (k + 2).min(PLANAR_SAMPLES);
+        let towards_zero = |i: usize| gs[i].map(|v| s * v);
+        let (Some(fk), Some(fk1)) = (towards_zero(k), towards_zero(k + 1)) else {
+            continue;
+        };
+        let left_higher = towards_zero(lo).is_none_or(|v| v >= fk) || lo == k;
+        let right_higher = towards_zero(hi).is_none_or(|v| v >= fk1) || hi == k + 1;
+        if !(left_higher && right_higher) {
+            continue;
+        }
+        let (mut a, mut b) = (phis[k], phis[k + 1]);
+        let mut ok = true;
+        for _ in 0..PLANAR_REFINE_ITERS {
+            let m1 = a + (b - a) / 3.0;
+            let m2 = b - (b - a) / 3.0;
+            let (Some(f1), Some(f2)) = (g(m1), g(m2)) else {
+                ok = false;
+                break;
+            };
+            if s * f1 < s * f2 {
+                b = m2;
+            } else {
+                a = m1;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let m = 0.5 * (a + b);
+        if g(m).is_some_and(|gm| gm.signum() != s && gm.abs() < half_pi) {
+            refine(phis[k], m, &mut out);
+            refine(m, phis[k + 1], &mut out);
+        }
+    }
+    out
+}
+
+/// Looser acceptance for bisection roots: the outgoing ray passes within a small angle of y.
+fn chain_reaches(x1: V3, x: [V3; 2], y: V3) -> bool {
+    let d1 = norm(sub(x[0], x1));
+    let Some((_, x3, d3)) = trace_chain(x1, d1) else {
+        return false;
+    };
+    len(sub(x3, x[1])) < 1e-6 && dot(d3, norm(sub(y, x3))) > 1.0 - 1e-9
+}
+
+/// Solid angle at x1 per unit light area, dω1/dA_y, for the chain leaving x1 in direction `w`:
+/// the inverse Jacobian determinant of the forward map from directions at x1 to points on the
+/// light plane (normal `light_n` through height `LIGHT_Y`), by central finite differences.
+pub fn lens_jacobian(x1: V3, w: V3, light_n: V3) -> Option<f64> {
+    let hit = |d: V3| -> Option<V3> {
+        let (_, x3, d3) = trace_chain(x1, d)?;
+        let denom = dot(d3, light_n);
+        if denom.abs() < 1e-12 {
+            return None;
+        }
+        let t = dot(sub([0.0, LIGHT_Y, 0.0], x3), light_n) / denom;
+        (t > 0.0).then(|| add(x3, mul(d3, t)))
+    };
+    let helper = if w[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let ta = norm(cross(w, helper));
+    let tb = cross(w, ta);
+    let eps = 1e-5;
+    let da = sub(
+        hit(norm(add(w, mul(ta, eps))))?,
+        hit(norm(add(w, mul(ta, -eps))))?,
+    );
+    let db = sub(
+        hit(norm(add(w, mul(tb, eps))))?,
+        hit(norm(add(w, mul(tb, -eps))))?,
+    );
+    let area_per_sr = dot(cross(da, db), light_n).abs() / (4.0 * eps * eps);
+    (area_per_sr > 0.0).then(|| 1.0 / area_per_sr)
+}
+
+/// Planar MNEE: one uniform light sample, all chains from `planar_chains`, each contributing
+/// f · T · L_e · cos1 · dω1/dA_y / p(y).
+pub fn mnee_planar_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let u = rng.next_f64() * 2.0 - 1.0;
+    let v = rng.next_f64() * 2.0 - 1.0;
+    let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+    let light_n = [0.0, -1.0, 0.0];
+    let mut result = 0.0;
+    for c in planar_chains(x1, y) {
+        let w = norm(sub(c[0], x1));
+        let Some(jac) = lens_jacobian(x1, w, light_n) else {
+            continue;
+        };
+        let cos1 = w[1];
+        result += albedo / std::f64::consts::PI
+            * transmittance(x1, c)
+            * LIGHT_RADIANCE
+            * cos1
+            * jac
+            * light_area();
+    }
+    result
+}
+
+/// Cosine-weighted BSDF sample counted only for chains the planar solver would not have found for
+/// the light point it reaches (deterministic partition). Together with `mnee_planar_estimate` this
+/// is an unbiased estimator of the full caustic: every chain is counted by exactly one technique.
+pub fn bsdf_remainder_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let r = rng.next_f64().sqrt();
+    let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+    let w = [r * phi.cos(), (1.0 - r * r).sqrt(), r * phi.sin()];
+    let Some((x2, x3, d3)) = trace_chain(x1, w) else {
+        return 0.0;
+    };
+    if d3[1] <= 0.0 {
+        return 0.0;
+    }
+    let t = (LIGHT_Y - x3[1]) / d3[1];
+    let y = add(x3, mul(d3, t));
+    if y[0].abs() > LIGHT_HALF || y[2].abs() > LIGHT_HALF {
+        return 0.0;
+    }
+    let covered = planar_chains(x1, y)
+        .iter()
+        .any(|c| len(sub(c[0], x2)) < 1e-5);
+    if covered {
+        return 0.0;
+    }
+    albedo * transmittance(x1, [x2, x3]) * LIGHT_RADIANCE
+}
+
+/// Planar MNEE with MIS against cosine BSDF sampling (balance heuristic). For a found chain with
+/// direction ω1 at x1, the MNEE solid-angle pdf is p(y) / (dω1/dA_y) and the BSDF pdf is cos1/π.
+/// Near a caustic fold dω1/dA_y diverges, the MNEE weight goes to zero, and BSDF sampling takes over,
+/// which removes the fold's variance spike.
+pub fn mnee_planar_mis_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let u = rng.next_f64() * 2.0 - 1.0;
+    let v = rng.next_f64() * 2.0 - 1.0;
+    let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+    let light_n = [0.0, -1.0, 0.0];
+    let p_y = 1.0 / light_area();
+    let mut result = 0.0;
+    for c in planar_chains(x1, y) {
+        let w = norm(sub(c[0], x1));
+        let Some(jac) = lens_jacobian(x1, w, light_n) else {
+            continue;
+        };
+        let cos1 = w[1];
+        let p_m = p_y / jac;
+        let p_b = cos1 / std::f64::consts::PI;
+        let weight = p_m / (p_m + p_b);
+        result +=
+            weight * albedo / std::f64::consts::PI * transmittance(x1, c) * LIGHT_RADIANCE * cos1
+                / p_m;
+    }
+    result
+}
+
+/// Cosine BSDF sample with the matching MIS weight: 1 for chains the planar solver misses at the
+/// reached light point, otherwise p_b / (p_m + p_b).
+pub fn bsdf_mis_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let r = rng.next_f64().sqrt();
+    let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+    let w = [r * phi.cos(), (1.0 - r * r).sqrt(), r * phi.sin()];
+    let Some((x2, x3, d3)) = trace_chain(x1, w) else {
+        return 0.0;
+    };
+    if d3[1] <= 0.0 {
+        return 0.0;
+    }
+    let t = (LIGHT_Y - x3[1]) / d3[1];
+    let y = add(x3, mul(d3, t));
+    if y[0].abs() > LIGHT_HALF || y[2].abs() > LIGHT_HALF {
+        return 0.0;
+    }
+    let covered = planar_chains(x1, y)
+        .iter()
+        .any(|c| len(sub(c[0], x2)) < 1e-5);
+    let weight = if covered {
+        match lens_jacobian(x1, w, [0.0, -1.0, 0.0]) {
+            Some(jac) => {
+                let p_m = (1.0 / light_area()) / jac;
+                let p_b = w[1] / std::f64::consts::PI;
+                p_b / (p_m + p_b)
+            }
+            None => 1.0,
+        }
+    } else {
+        1.0
+    };
+    weight * albedo * transmittance(x1, [x2, x3]) * LIGHT_RADIANCE
+}
+
 /// Physical validity: the chain enters the sphere at x2 and leaves at x3, and both
 /// interactions obey Snell's law in the direction actually followed by the chain.
 pub fn valid_chain(x1: V3, x: [V3; 2], y: V3) -> bool {
@@ -1647,5 +1955,196 @@ mod checks {
                 vu * t_amort
             );
         }
+    }
+
+    /// Straight-line-seeded MNEE (one walk per sample) against cosine-weighted brute force, at two
+    /// floor points: success rate, bias against a 5M-sample uniform reference, and equal-time var·t.
+    #[test]
+    #[ignore]
+    fn straight_line_mnee_equal_time() {
+        let albedo = 0.8;
+        for x1 in [[0.2, 0.0, 0.0], [0.3, 0.0, 0.1]] {
+            let mut rng = Rng::new(7);
+            let reference: f64 = (0..5_000_000)
+                .map(|_| brute_force_estimate(&mut rng, x1, albedo))
+                .sum::<f64>()
+                / 5_000_000.0;
+            let n = 1_000_000usize;
+            let mut rng = Rng::new(31);
+            let t0 = Instant::now();
+            let c: Vec<f64> = (0..n)
+                .map(|_| brute_cosine_estimate(&mut rng, x1, albedo))
+                .collect();
+            let t_c = t0.elapsed().as_secs_f64() / n as f64;
+            let (_, vc) = stats(&c);
+            let nm = 200_000usize;
+            let mut rng = Rng::new(51);
+            let t0 = Instant::now();
+            let m: Vec<f64> = (0..nm)
+                .map(|_| mnee_straight_estimate(&mut rng, x1, albedo))
+                .collect();
+            let t_m = t0.elapsed().as_secs_f64() / nm as f64;
+            let (mm, vm) = stats(&m);
+            let nonzero = m.iter().filter(|&&v| v > 0.0).count();
+            eprintln!(
+                "x1 {x1:?}: reference {reference:.5} | straight MNEE mean {mm:.5} (bias {:+.5}, {:+.2}%) nonzero {:.1}% var {vm:.4} t {:.2} µs var·t {:.3e} | cosine var {vc:.3} t {:.3} µs var·t {:.3e} | cosine/this {:.2}",
+                mm - reference,
+                100.0 * (mm - reference) / reference,
+                100.0 * nonzero as f64 / nm as f64,
+                t_m * 1e6,
+                vm * t_m,
+                t_c * 1e6,
+                vc * t_c,
+                (vc * t_c) / (vm * t_m)
+            );
+        }
+    }
+
+    /// Planar MNEE (all chains by symmetry reduction) plus the BSDF remainder: unbiasedness at two
+    /// floor points (one inside the caustic fold) and equal-time var·t against cosine brute force.
+    #[test]
+    #[ignore]
+    fn planar_mnee_unbiased_and_equal_time() {
+        let albedo = 0.8;
+        for x1 in [[0.2, 0.0, 0.0], [0.3, 0.0, 0.1], [0.45, 0.0, -0.2]] {
+            let mut rng = Rng::new(7);
+            let nref = 5_000_000usize;
+            let refs: Vec<f64> = (0..nref)
+                .map(|_| brute_force_estimate(&mut rng, x1, albedo))
+                .collect();
+            let (reference, vr) = stats(&refs);
+            let se_ref = (vr / nref as f64).sqrt();
+            let n = 1_000_000usize;
+            let mut rng = Rng::new(31);
+            let t0 = Instant::now();
+            let c: Vec<f64> = (0..n)
+                .map(|_| brute_cosine_estimate(&mut rng, x1, albedo))
+                .collect();
+            let t_c = t0.elapsed().as_secs_f64() / n as f64;
+            let (_, vc) = stats(&c);
+            let nm = 200_000usize;
+            let mut rng = Rng::new(51);
+            let t0 = Instant::now();
+            let m: Vec<f64> = (0..nm)
+                .map(|_| {
+                    mnee_planar_estimate(&mut rng, x1, albedo)
+                        + bsdf_remainder_estimate(&mut rng, x1, albedo)
+                })
+                .collect();
+            let t_m = t0.elapsed().as_secs_f64() / nm as f64;
+            let (mm, vm) = stats(&m);
+            let se_m = (vm / nm as f64).sqrt();
+            let mut rng = Rng::new(52);
+            let rem: Vec<f64> = (0..nm)
+                .map(|_| bsdf_remainder_estimate(&mut rng, x1, albedo))
+                .collect();
+            let (mrem, _) = stats(&rem);
+            eprintln!(
+                "x1 {x1:?}: reference {reference:.5} ± {se_ref:.5} | planar MNEE + remainder {mm:.5} ± {se_m:.5} (diff {:+.2}σ) remainder share {:.2}% | var {vm:.4} t {:.2} µs var·t {:.3e} | cosine var·t {:.3e} | cosine/this {:.1}",
+                (mm - reference) / (se_m * se_m + se_ref * se_ref).sqrt(),
+                100.0 * mrem / reference.max(1e-12),
+                t_m * 1e6,
+                vm * t_m,
+                vc * t_c,
+                (vc * t_c) / (vm * t_m)
+            );
+        }
+    }
+
+    /// MIS-combined planar MNEE + BSDF: unbiasedness and equal-time var·t at three floor points
+    /// spanning the caustic centre, the fold and the edge region.
+    #[test]
+    #[ignore]
+    fn planar_mnee_mis_unbiased_and_equal_time() {
+        let albedo = 0.8;
+        for x1 in [
+            [0.2, 0.0, 0.0],
+            [0.3, 0.0, 0.1],
+            [0.1, 0.0, 0.25],
+            [0.35, 0.0, 0.0],
+        ] {
+            let mut rng = Rng::new(7);
+            let nref = 5_000_000usize;
+            let refs: Vec<f64> = (0..nref)
+                .map(|_| brute_force_estimate(&mut rng, x1, albedo))
+                .collect();
+            let (reference, vr) = stats(&refs);
+            let se_ref = (vr / nref as f64).sqrt();
+            let n = 1_000_000usize;
+            let mut rng = Rng::new(31);
+            let t0 = Instant::now();
+            let c: Vec<f64> = (0..n)
+                .map(|_| brute_cosine_estimate(&mut rng, x1, albedo))
+                .collect();
+            let t_c = t0.elapsed().as_secs_f64() / n as f64;
+            let (_, vc) = stats(&c);
+            let nm = 200_000usize;
+            let mut rng = Rng::new(51);
+            let t0 = Instant::now();
+            let m: Vec<f64> = (0..nm)
+                .map(|_| {
+                    mnee_planar_mis_estimate(&mut rng, x1, albedo)
+                        + bsdf_mis_estimate(&mut rng, x1, albedo)
+                })
+                .collect();
+            let t_m = t0.elapsed().as_secs_f64() / nm as f64;
+            let (mm, vm) = stats(&m);
+            let se_m = (vm / nm as f64).sqrt();
+            eprintln!(
+                "x1 {x1:?}: reference {reference:.5} ± {se_ref:.5} | MIS planar MNEE+BSDF {mm:.5} ± {se_m:.5} (diff {:+.2}σ) | var {vm:.4} t {:.2} µs var·t {:.3e} | cosine var {vc:.3} var·t {:.3e} | cosine/this {:.1}",
+                (mm - reference) / (se_m * se_m + se_ref * se_ref).sqrt().max(1e-300),
+                t_m * 1e6,
+                vm * t_m,
+                vc * t_c,
+                (vc * t_c) / (vm * t_m).max(1e-300)
+            );
+        }
+    }
+
+    /// Where are the chains the planar solver misses? For BSDF hits through the sphere that the
+    /// solver does not cover, print the in-plane angle as a fraction of the visible half-arc, the
+    /// number of chains the solver did find, and the Fresnel transmittance of the missed chain.
+    #[test]
+    #[ignore]
+    fn planar_solver_misses() {
+        let x1: V3 = [0.3, 0.0, 0.1];
+        let mut rng = Rng::new(5);
+        let mut hist = [0usize; 10];
+        let (mut hits, mut missed) = (0usize, 0usize);
+        let mut found_counts = [0usize; 5];
+        let mut t_missed = 0.0;
+        for _ in 0..3_000_000 {
+            let r = rng.next_f64().sqrt();
+            let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+            let w = [r * phi.cos(), (1.0 - r * r).sqrt(), r * phi.sin()];
+            let Some((x2, x3, d3)) = trace_chain(x1, w) else {
+                continue;
+            };
+            if d3[1] <= 0.0 {
+                continue;
+            }
+            let t = (LIGHT_Y - x3[1]) / d3[1];
+            let y = add(x3, mul(d3, t));
+            if y[0].abs() > LIGHT_HALF || y[2].abs() > LIGHT_HALF {
+                continue;
+            }
+            hits += 1;
+            let chains = planar_chains(x1, y);
+            if chains.iter().any(|c| len(sub(c[0], x2)) < 1e-5) {
+                continue;
+            }
+            missed += 1;
+            found_counts[chains.len().min(4)] += 1;
+            t_missed += transmittance(x1, [x2, x3]);
+            let e1 = norm(sub(SPHERE_C, x1));
+            let phi_max = (SPHERE_R / len(sub(SPHERE_C, x1))).asin();
+            let ang = dot(w, e1).clamp(-1.0, 1.0).acos() / phi_max;
+            hist[((ang * 10.0) as usize).min(9)] += 1;
+        }
+        eprintln!(
+            "hits {hits}, missed {missed} ({:.2}%), mean T of missed {:.3} | solver chain counts when missed {found_counts:?} | |φ|/φmax histogram (0.0–1.0 in tenths) {hist:?}",
+            100.0 * missed as f64 / hits.max(1) as f64,
+            t_missed / missed.max(1) as f64
+        );
     }
 }

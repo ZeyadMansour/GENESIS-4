@@ -102,6 +102,7 @@ const FLAG_NEE: u32 = 2u;
 const FLAG_SOBOL: u32 = 4u;
 const FLAG_ENVMAP: u32 = 8u;
 const FLAG_SPECTRAL: u32 = 16u;
+const FLAG_MNEE: u32 = 32u;
 
 @group(0) @binding(0) var<uniform> params: PathParams;
 @group(0) @binding(1) var<uniform> camera: CameraUniforms;

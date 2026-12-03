@@ -32,6 +32,8 @@
 #include "common/trace.wgsl"
 #include "common/bsdf.wgsl"
 #include "common/spectral.wgsl"
+#include "common/mnee.wgsl"
+#include "common/guide.wgsl"
 
 struct GpuEmitter {
     tri: u32,
@@ -81,6 +83,22 @@ fn spec_add(c: f32, m: vec4<f32>) {
 fn mis_power(p: f32, q: f32) -> f32 {
     let p2 = p * p;
     return p2 / max(p2 + q * q, 1e-30);
+}
+
+fn luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Density of the continuation sampler at a vertex: the BSDF, or with path guiding the
+// BSDF/guide mixture. wi is local, wi_w the same direction in world space.
+fn cont_pdf(m: GpuMaterial, wo: vec3<f32>, wi: vec3<f32>, wi_w: vec3<f32>, cell: u32, guided: bool) -> f32 {
+    let pb = bsdf_pdf(m, wo, wi);
+#ifdef GLINT_GUIDING
+    if (guided) {
+        return GUIDE_ALPHA * pb + (1.0 - GUIDE_ALPHA) * guide_pdf(cell, wi_w);
+    }
+#endif
+    return pb;
 }
 
 // Orthonormal tangent for unit normal n (Duff et al., JCGT 2017).
@@ -155,6 +173,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Static per dispatch: these decide which random numbers are drawn.
     let area_on = nee_on && params.emitter_count > 0u && env_prob < 1.0;
     let env_on = nee_on && env_map && env_prob > 0.0;
+    // Manifold NEE through glass spheres (M6; common/mnee.wgsl). Not with dispersion.
+    let mnee_on = (params.flags & FLAG_MNEE) != 0u && params.emitter_count > 0u
+        && params.sphere_count > 0u && !spectral;
 
     var rays = 0u;
     var throughput = vec3<f32>(1.0);
@@ -162,6 +183,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // The previous BSDF-sampled vertex and that sample's density, for MIS on hits.
     var prev_pos = vec3<f32>(0.0);
     var prev_pdf = 0.0;
+    // MNEE partition state for BSDF-sampled chains x1 -> glass sphere -> emitter:
+    // 0 none, 1 left a diffuse vertex x1, 2 entered sphere ch_sphere at ch_x2, 3 left it.
+    var ch_state = 0u;
+    // MNEE runs at the first non-glass vertex of the path only (the visible surface, or the one
+    // seen through glass): that is where caustics are seen. Deeper vertices keep BSDF-only
+    // caustics with weight 1, so the partition stays exact.
+    var mnee_left = mnee_on;
+#ifdef GLINT_GUIDING
+    // Training records for the guided vertices of this path: cell, bin of the sampled
+    // direction, luminance of the radiance so far and of the throughput after the vertex, and
+    // the sampling density. At the end, the radiance found behind each vertex is deposited.
+    var g_n = 0u;
+    var g_cell: array<u32, 4>;
+    var g_bin: array<u32, 4>;
+    var g_r0: array<f32, 4>;
+    var g_tp: array<f32, 4>;
+    var g_pdf: array<f32, 4>;
+#endif
+    var ch_x1 = vec3<f32>(0.0);
+    var ch_pb = 0.0;
+    var ch_sphere = 0u;
+    var ch_x2 = vec3<f32>(0.0);
 
     for (var bounce = 0u; bounce <= params.max_bounces; bounce++) {
         let hit = intersect_scene(org, dir, T_MAX);
@@ -192,6 +235,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             mat.albedo = vec3<f32>(1.0);
         }
         let front = dot(ng, dir) < 0.0;
+        // Advance the chain state machine with this hit.
+        let chain_prev = ch_state;
+        ch_state = 0u;
+        if (mnee_on && hit.kind == KIND_SPHERE && mat_in.transmission > 0.5) {
+            if (chain_prev == 1u && front) {
+                ch_state = 2u;
+                ch_sphere = hit.index;
+                ch_x2 = p;
+            } else if (chain_prev == 2u && !front && hit.index == ch_sphere) {
+                ch_state = 3u;
+            }
+        }
 
         // Emission from the front side, MIS-weighted against area NEE when reached by BSDF sampling.
         if (front && any(mat.emission > vec3<f32>(0.0))) {
@@ -202,6 +257,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cos_l = max(abs(dot(ng, dir)), 1e-8);
                 let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
                 w = mis_power(prev_pdf, p_light);
+            }
+            // A transmission chain through a sphere that MNEE also samples: MIS against MNEE.
+            if (chain_prev == 3u && hit.kind == KIND_TRIANGLE) {
+                w = mnee_bsdf_weight(ch_x1, ch_pb, ch_x2, ch_sphere, p, ng);
             }
             radiance += throughput * mat.emission * w;
             spec_add(throughput.x * mat.emission.x * w, vec4<f32>(1.0));
@@ -220,6 +279,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Area NEE (dims: 3).
         // Smooth glass is specular: no light sampling at this vertex.
         let glass = mat.transmission > 0.5;
+        var guided = false;
+        var gcell = 0u;
+#ifdef GLINT_GUIDING
+        guided = !glass && !spectral;
+        if (guided) {
+            gcell = guide_cell(p);
+        }
+#endif
         if (area_on && !glass) {
             let u = rng_next(&rng) * params.light_area;
             let ei = pick_emitter(u, params.emitter_count);
@@ -243,9 +310,89 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let wi = vec3<f32>(dot(wi_w, t), dot(wi_w, b), dot(wi_w, n));
                     let f = bsdf_eval(mat, wo, wi);
                     let p_light = (1.0 - env_prob) * dist2 / (cos_l * params.light_area);
-                    let p_bsdf = bsdf_pdf(mat, wo, wi);
+                    let p_bsdf = cont_pdf(mat, wo, wi, wi_w, gcell, guided);
                     radiance += throughput * f * cos_s * le * mis_power(p_light, p_bsdf) / p_light;
                     spec_add(throughput.x * f.x * cos_s * le.x * mis_power(p_light, p_bsdf) / p_light, af);
+                }
+            }
+        }
+
+        // Manifold NEE (dims: 3): a light point y, then every refractive chain to it through
+        // each glass sphere, found by the planar solver.
+        let mnee_here = mnee_left && !glass && bounce + 3u <= params.max_bounces;
+        if (!glass) {
+            mnee_left = false;
+        }
+        if (mnee_here) {
+            let u = rng_next(&rng) * params.light_area;
+            let ei = pick_emitter(u, params.emitter_count);
+            let tri = triangles[emitters[ei].tri];
+            let r1 = rng_next(&rng);
+            let r2 = rng_next(&rng);
+            let s = sqrt(r1);
+            let y = tri.v0 + tri.e1 * (s * (1.0 - r2)) + tri.e2 * (s * r2);
+            let nl = normalize(cross(tri.e1, tri.e2));
+            let le = emission_at_bary(emitters[ei].tri, vec3<f32>(1.0 - s, s * (1.0 - r2), s * r2), tri.material);
+            let p_area = 1.0 / params.light_area;
+            for (var si = 0u; si < params.sphere_count; si++) {
+                let sc = aux[1u + 2u * si];
+                let smat = materials[u32(aux[2u + 2u * si].x)];
+                if (smat.transmission < 0.5) {
+                    continue;
+                }
+                let pl = mnee_plane(p, y, sc.xyz, sc.w);
+                if (!pl.ok) {
+                    continue;
+                }
+                let roots = mnee_solve(p, y, sc.xyz, sc.w, smat.ior, pl);
+                for (var k = 0u; k < roots.n; k++) {
+                    let w1 = mnee_dir(pl, roots.phi[k]);
+                    let cos_s = dot(n, w1);
+                    if (cos_s <= 0.0) {
+                        continue;
+                    }
+                    let ch = mnee_trace(p, w1, sc.xyz, sc.w, smat.ior);
+                    if (!ch.ok) {
+                        continue;
+                    }
+                    let to_y = y - ch.x3;
+                    let dist_y = length(to_y);
+                    let d3y = to_y / dist_y;
+                    if (dot(nl, -d3y) <= 0.0) {
+                        continue;
+                    }
+                    // Visibility of the three segments: x1 -> x2 and x2 -> x3 must hit this
+                    // sphere where the chain says; x3 -> y must be clear.
+                    let h1 = intersect_scene(p + n * RAY_EPS, w1, T_MAX);
+                    let d2 = normalize(ch.x3 - ch.x2);
+                    let n2 = (ch.x2 - sc.xyz) / sc.w;
+                    let h2 = intersect_scene(ch.x2 - n2 * RAY_EPS, d2, T_MAX);
+                    let n3 = (ch.x3 - sc.xyz) / sc.w;
+                    let h3 = intersect_scene(ch.x3 + n3 * RAY_EPS, d3y, dist_y * (1.0 - SHADOW_EPS));
+                    rays += 3u;
+                    let tol = 1e-3 * sc.w + 4.0 * RAY_EPS;
+                    if (h1.kind != KIND_SPHERE || h1.index != si
+                        || abs(h1.t - length(ch.x2 - p)) > tol) {
+                        continue;
+                    }
+                    if (h2.kind != KIND_SPHERE || h2.index != si
+                        || abs(h2.t - length(ch.x3 - ch.x2)) > tol) {
+                        continue;
+                    }
+                    if (h3.kind != KIND_MISS) {
+                        continue;
+                    }
+                    let jac = mnee_jacobian(p, w1, sc.xyz, sc.w, smat.ior, y, nl);
+                    if (jac <= 0.0) {
+                        continue;
+                    }
+                    let tr = mnee_transmittance(w1, ch, sc.xyz, sc.w, smat.ior);
+                    let wi = vec3<f32>(dot(w1, t), dot(w1, b), dot(w1, n));
+                    let f = bsdf_eval(mat, wo, wi);
+                    let p_m = p_area / jac;
+                    let p_bc = cont_pdf(mat, wo, wi, w1, gcell, guided) * tr;
+                    let c = f * cos_s * tr * le * mis_power(p_m, p_bc) / p_m;
+                    radiance += throughput * c;
                 }
             }
         }
@@ -263,7 +410,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (sh.kind == KIND_MISS) {
                     let wi = vec3<f32>(dot(es.dir, t), dot(es.dir, b), dot(es.dir, n));
                     let f = bsdf_eval(mat, wo, wi);
-                    let p_bsdf = bsdf_pdf(mat, wo, wi);
+                    let p_bsdf = cont_pdf(mat, wo, wi, es.dir, gcell, guided);
                     radiance += throughput * f * cos_s * es.rgb * mis_power(p_env, p_bsdf) / p_env;
                     spec_add(throughput.x * f.x * cos_s * es.rgb.x * mis_power(p_env, p_bsdf) / p_env, af);
                 }
@@ -288,7 +435,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 SPEC_WL = vec4<f32>(1.0, 0.0, 0.0, 0.0);
             }
         } else {
+#ifdef GLINT_GUIDING
+            if (guided) {
+                // One-sample mixture: the guide with probability 1 - GUIDE_ALPHA, else the BSDF;
+                // either way the density is the mixture's.
+                if (rng_next(&rng) >= GUIDE_ALPHA) {
+                    let dw = guide_sample(gcell, u1, u2, uc);
+                    bs.wi = vec3<f32>(dot(dw, t), dot(dw, b), dot(dw, n));
+                    bs.valid = bs.wi.z > 0.0 && wo.z > 0.0;
+                    if (bs.valid) {
+                        bs.f = bsdf_eval(mat, wo, bs.wi);
+                    }
+                } else {
+                    bs = bsdf_sample(mat, wo, u1, u2, uc);
+                }
+                if (bs.valid) {
+                    let dw = bs.wi.x * t + bs.wi.y * b + bs.wi.z * n;
+                    bs.pdf = cont_pdf(mat, wo, bs.wi, dw, gcell, true);
+                    bs.valid = bs.pdf > 0.0;
+                }
+            } else {
+                bs = bsdf_sample(mat, wo, u1, u2, uc);
+            }
+#else
             bs = bsdf_sample(mat, wo, u1, u2, uc);
+#endif
         }
         if (!bs.valid) {
             break;
@@ -297,6 +468,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         SPEC_TP *= af;
         // A specular bounce gets full emission weight: the light was not sampled here.
         prev_pdf = select(bs.pdf, 1e15, glass);
+        if (mnee_here && bs.wi.z > 0.0) {
+            ch_state = 1u;
+            ch_x1 = p;
+            ch_pb = bs.pdf;
+        } else if (!glass) {
+            ch_state = 0u;
+        }
         prev_pos = p;
         dir = bs.wi.x * t + bs.wi.y * b + bs.wi.z * n;
         // Refracted rays start on the far side of the surface.
@@ -315,8 +493,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The path weight is throughput × SPEC_TP; dividing the grey part once is enough.
             throughput /= q;
         }
+#ifdef GLINT_GUIDING
+        if (guided && g_n < 4u) {
+            g_cell[g_n] = gcell;
+            g_bin[g_n] = guide_bin(dir);
+            g_r0[g_n] = luminance(radiance);
+            g_tp[g_n] = luminance(throughput);
+            g_pdf[g_n] = bs.pdf;
+            g_n += 1u;
+        }
+#endif
     }
 
+#ifdef GLINT_GUIDING
+    // Deposit, for each guided vertex, the radiance found behind it over the sampling density.
+    let r_end = luminance(radiance);
+    for (var i = 0u; i < g_n; i++) {
+        let l = (r_end - g_r0[i]) / max(g_tp[i], 1e-8);
+        guide_deposit(g_cell[i], g_bin[i], l / g_pdf[i], rng_next(&rng));
+    }
+#endif
     if (spectral) {
         // Hero-wavelength estimate of XYZ. Undispersed radiance is averaged over the four
         // wavelengths; after a dispersive split only the hero's term is kept, with weight 1.

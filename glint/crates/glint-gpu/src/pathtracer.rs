@@ -49,6 +49,18 @@ pub struct PathTracerOptions {
     /// Next-event estimation to area emitters, MIS-combined with BSDF sampling.
     /// Off gives the M1 BSDF-only estimator (for variance comparisons).
     pub use_nee: bool,
+    /// Manifold next-event estimation for caustics through smooth glass spheres (M6,
+    /// docs/research/manifold-nee.md). At each diffuse vertex a light point is sampled and every
+    /// refractive chain through each glass sphere is found by a symmetry-reduced 1D solve; the
+    /// result is MIS-combined with BSDF sampling, so the estimator stays unbiased. Off by default.
+    /// Megakernel only.
+    pub mnee: bool,
+    /// Path guiding (M6, docs/research/path-guiding.md): a spatial grid of directional
+    /// histograms of incident radiance, trained online from every frame's paths and sampled in
+    /// a one-sample mixture with the BSDF; every frame stays unbiased. Needs one storage buffer
+    /// more than the baseline (9; ignored where the adapter allows fewer) and 3 MB for the
+    /// guide. Off by default. Megakernel only; not with `spectral`.
+    pub guiding: bool,
     /// Tile edge in pixels.
     pub tile_size: u32,
     /// Surface format to build the present pipeline for (`None`: headless).
@@ -73,6 +85,8 @@ impl Default for PathTracerOptions {
             use_sobol: true,
             spectral: false,
             count_rays: false,
+            mnee: false,
+            guiding: false,
             present_aces: false,
             tile_size: DEFAULT_TILE_SIZE_PX,
             present_format: None,
@@ -116,6 +130,61 @@ fn spectral_aux(aux: &[[f32; 4]]) -> Vec<[f32; 4]> {
     out
 }
 
+/// Guide layout, mirrored from `common/guide.wgsl`.
+const GUIDE_CELLS: u32 = 1000;
+const GUIDE_BINS: usize = 256;
+const GUIDE_HEADER: usize = 8;
+const GUIDE_CLAMP: f64 = 1000.0;
+
+/// Initial guide buffer: header (padded scene bounds, deposit scale), zero energy, a uniform
+/// CDF in every cell, zero deposits.
+fn guide_init(scene: &Scene, gpu: &glint_core::scene::GpuScene, pixels: u32) -> Vec<u32> {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    let mut grow = |p: [f32; 3]| {
+        for a in 0..3 {
+            lo[a] = lo[a].min(p[a]);
+            hi[a] = hi[a].max(p[a]);
+        }
+    };
+    for t in &gpu.triangles {
+        grow(t.v0);
+        grow(std::array::from_fn(|a| t.v0[a] + t.e1[a]));
+        grow(std::array::from_fn(|a| t.v0[a] + t.e2[a]));
+    }
+    for s in &scene.spheres {
+        let c = s.center;
+        grow(std::array::from_fn(|a| c[a] - s.radius));
+        grow(std::array::from_fn(|a| c[a] + s.radius));
+    }
+    if !lo[0].is_finite() {
+        lo = [-1.0; 3];
+        hi = [1.0; 3];
+    }
+    for a in 0..3 {
+        let pad = 1e-3 * (hi[a] - lo[a]).max(1e-3);
+        lo[a] -= pad;
+        hi[a] += pad;
+    }
+    // Fixed-point scale: a frame deposits at most 4 clamped values per pixel into one bin, so
+    // a bin's u32 sum cannot overflow within a frame.
+    let scale = (4.0e9 / (pixels.max(1) as f64 * 4.0 * GUIDE_CLAMP)) as f32;
+    let n = GUIDE_CELLS as usize * GUIDE_BINS;
+    let mut v = vec![0u32; GUIDE_HEADER + 3 * n];
+    for a in 0..3 {
+        v[a] = lo[a].to_bits();
+        v[3 + a] = hi[a].to_bits();
+    }
+    v[6] = scale.to_bits();
+    let cdf = GUIDE_HEADER + n;
+    for c in 0..GUIDE_CELLS as usize {
+        for k in 0..GUIDE_BINS {
+            v[cdf + c * GUIDE_BINS + k] = ((k + 1) as f32 / GUIDE_BINS as f32).to_bits();
+        }
+    }
+    v
+}
+
 /// GPU path tracer for one scene and image size.
 pub struct PathTracer {
     settings: RenderSettings,
@@ -130,6 +199,8 @@ pub struct PathTracer {
     pipeline: wgpu::ComputePipeline,
     /// Per-pixel intersection counts (only with `PathTracerOptions::count_rays`).
     ray_counts: Option<wgpu::Buffer>,
+    /// Path-guiding buffer and its per-frame build pipeline (only with `guiding`).
+    guide: Option<(wgpu::Buffer, wgpu::ComputePipeline)>,
     bind_group: wgpu::BindGroup,
     present: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
     wavefront: Option<crate::wavefront::Wavefront>,
@@ -454,7 +525,7 @@ impl PathTracer {
                 0
             } else {
                 PathParams::FLAG_ENVMAP
-            }),
+            }) | (if opts.mnee { PathParams::FLAG_MNEE } else { 0 }),
             emitter_count: gpu.emitters.len() as u32,
             light_area: gpu.light_area,
             env_prob,
@@ -465,6 +536,29 @@ impl PathTracer {
         if opts.count_rays {
             defines.flag("GLINT_COUNT_RAYS");
         }
+        let baseline_storage = 8 + u32::from(opts.count_rays);
+        let guiding = opts.guiding
+            && !opts.spectral
+            && !opts.wavefront
+            && limits.max_storage_buffers_per_shader_stage > baseline_storage;
+        if guiding {
+            defines.flag("GLINT_GUIDING");
+        }
+        let guide_buf: Option<wgpu::Buffer> = if guiding {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("guide"),
+                    contents: bytemuck::cast_slice(&guide_init(
+                        scene,
+                        &gpu,
+                        settings.pixel_count(),
+                    )),
+                    usage: wgpu::BufferUsages::STORAGE,
+                }),
+            )
+        } else {
+            None
+        };
         let (module, _) = kernel::compile(ctx, "kernels/pathtrace.wgsl", &defines).await?;
         let ray_buf: Option<wgpu::Buffer> = if opts.count_rays {
             let zeros = vec![0u32; settings.pixel_count() as usize];
@@ -512,6 +606,13 @@ impl PathTracer {
         if opts.count_rays {
             bgl_entries.push(bgl_entry(
                 17,
+                wgpu::BufferBindingType::Storage { read_only: false },
+                false,
+            ));
+        }
+        if guiding {
+            bgl_entries.push(bgl_entry(
+                18,
                 wgpu::BufferBindingType::Storage { read_only: false },
                 false,
             ));
@@ -607,11 +708,25 @@ impl PathTracer {
                 resource: b.as_entire_binding(),
             });
         }
+        if let Some(b) = &guide_buf {
+            bg_entries.push(wgpu::BindGroupEntry {
+                binding: 18,
+                resource: b.as_entire_binding(),
+            });
+        }
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pathtrace-bg"),
             layout: &bgl,
             entries: &bg_entries,
         });
+        let guide = match guide_buf {
+            Some(buf) => Some((
+                buf,
+                kernel::compute_pipeline(ctx, "guide-build", &module, "guide_build", Some(&layout))
+                    .await?,
+            )),
+            None => None,
+        };
 
         // Wavefront passes need more storage buffers than the megakernel: use them only
         // where the adapter allows it (WebGPU baseline is 8; the wavefront needs 11).
@@ -720,6 +835,7 @@ impl PathTracer {
             denoiser,
             pipeline,
             ray_counts: ray_buf,
+            guide,
             bind_group,
             present,
             wavefront,
@@ -874,7 +990,29 @@ impl PathTracer {
             }
             ctx.queue.submit([enc.finish()]);
         }
+        if let Some((_, build)) = &self.guide {
+            let mut enc = ctx
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("guide-build"),
+                });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("guide-build"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(build);
+                pass.set_bind_group(0, &self.bind_group, &[0]);
+                pass.dispatch_workgroups(GUIDE_CELLS.div_ceil(64), 1, 1);
+            }
+            ctx.queue.submit([enc.finish()]);
+        }
         self.frame_index += 1;
+    }
+
+    /// Whether path guiding is active (requested, and allowed by the adapter and options).
+    pub fn uses_guiding(&self) -> bool {
+        self.guide.is_some()
     }
 
     /// Record the resolve/present pass into `target` (no-op when headless).

@@ -124,6 +124,9 @@ impl PathParams {
     pub const FLAG_ENVMAP: u32 = 8;
     /// Spectral transport: hero wavelengths, dispersion, XYZ output (megakernel, grey scenes).
     pub const FLAG_SPECTRAL: u32 = 16;
+    /// Manifold next-event estimation through smooth glass spheres (M6), MIS-combined with BSDF
+    /// sampling (megakernel only).
+    pub const FLAG_MNEE: u32 = 32;
 }
 
 /// One node of the flattened BVH. WGSL twin: `GpuBvhNode`. 32 bytes.
