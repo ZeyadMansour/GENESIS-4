@@ -13,7 +13,9 @@
 //! Ignored by default (renders many samples). Run with:
 //!   cargo test -q --release -p glint-gpu --test caustic -- --ignored --nocapture
 //! Environment: GLINT_CAUSTIC_SPP (default 64), GLINT_CAUSTIC_SEEDS (default 8),
-//! GLINT_CAUSTIC_REF_SPP (default 2048). Timings on the software adapter are indicative only.
+//! GLINT_CAUSTIC_REF_SPP (default 2048), GLINT_CAUSTIC_SEED0 (first seed of the measured
+//! renders, default 0; set it to repeat a measurement on fresh seeds). Timings on the
+//! software adapter are indicative only.
 
 use std::time::Instant;
 
@@ -148,7 +150,8 @@ fn measure(
     let mut secs = 0.0;
     // Warm-up render: pipeline compilation is excluded from the timings.
     let _ = render(ctx, 77_777, 1, opts);
-    for seed in 0..seeds {
+    let seed0 = env_u32("GLINT_CAUSTIC_SEED0", 0);
+    for seed in seed0..seed0 + seeds {
         let (img, t) = render(ctx, seed, spp, opts);
         secs += t;
         runs.push(img);
@@ -426,5 +429,27 @@ fn caustic_mnee_difference_map() {
             .collect();
         eprintln!("{}", row.join(" "));
     }
+    assert!(ctx.take_errors().is_empty());
+}
+
+/// Diagnostic: render one MNEE sample and write the raw RGB f32 image (little-endian, row-major,
+/// 128 × 128) to the path in GLINT_DUMP. Used by tests/scripts/mnee_rootcheck, which patches the
+/// kernel so each pixel reports solver root counts for one (floor point, light point) pair.
+#[test]
+#[ignore]
+fn caustic_dump() {
+    let Some(ctx) = ctx() else { return };
+    let Ok(path) = std::env::var("GLINT_DUMP") else {
+        eprintln!("GLINT_DUMP not set; nothing to do");
+        return;
+    };
+    let opts = PathTracerOptions {
+        mnee: true,
+        ..Default::default()
+    };
+    let (img, _) = render(&ctx, 1, 1, &opts);
+    let bytes: Vec<u8> = img.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    eprintln!("wrote {} floats to {path}", img.len());
     assert!(ctx.take_errors().is_empty());
 }

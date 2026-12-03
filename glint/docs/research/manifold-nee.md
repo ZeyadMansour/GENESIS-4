@@ -2,7 +2,7 @@
 
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
-the water sphere it cuts per-pixel variance **3.1–3.4× at equal time** on the software adapter
+the water sphere it cuts per-pixel variance **2.7–3.4× at equal time** on the software adapter
 (an estimated 4.6× on an iPhone GPU, derived; see below) and 6.5× at equal samples.
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
@@ -65,7 +65,34 @@ the last source of bias (below). The final design decides ownership from the cha
 owns a chain exactly when J · A_light < MNEE_JAC_MAX (= 1). Both strategies evaluate that test
 with the same function on the same chain. The BSDF side no longer re-solves, which is also
 cheaper. Near a fold J diverges, so the excluded chains are the ones where MNEE's MIS weight was
-already close to zero. Leaving them to BSDF sampling is not free. Measured with the threshold halved (MNEE_JAC_MAX = 0.5, which excludes more chains), per-sample variance rose from 0.105 to 0.125 (+19%) and the equal-time gain fell from 3.12× to 2.66× in the same run. The threshold of 1 was not tuned further; no run with a larger threshold was checked for bias, so the cost of the exclusion at threshold 1 is bounded only by the 0.5 measurement.
+already close to zero. Leaving them to BSDF sampling is not free; the cut-off sweep below
+measures what it costs.
+
+### Cut-off sweep (fresh seeds)
+
+MNEE_JAC_MAX was set to each value in turn (a temporary shader edit, restored afterwards). For
+each: `caustic_mnee_vs_baseline` at 32 spp × 24 seeds on two fresh seed sets
+(`GLINT_CAUSTIC_SEED0` = 1000 and 2000), and `caustic_unbiased` at 32 × 512 spp (seeds from
+80 000) against a fresh baseline of 0.54578 ± 0.00095 (32 × 512 spp, seeds from 70 000). The
+same seeds are used at every cut-off, so the rows compare like with like. Software adapter.
+
+| Cut-off | MNEE variance, 32 spp | Equal spp | Equal time (var · t) | Equal time (spp-matched) | Bias vs fresh baseline |
+|---|---|---|---|---|---|
+| 0.25 | 0.158 / 0.171 | 4.53 / 3.96× | 2.08 / 2.01× | 1.78 / 1.80× | +0.00161 ± 0.00113 (+1.4σ) |
+| 0.5 | 0.123 / 0.128 | 5.85 / 5.28× | 2.84 / 2.48× | 2.81 / 2.35× | +0.00080 ± 0.00109 (+0.7σ) |
+| **1.0 (shipped)** | **0.105 / 0.108** | **6.82 / 6.27×** | **3.31 / 2.77×** | **3.39 / 2.67×** | **+0.00046 ± 0.00107 (+0.4σ)** |
+| 2.0 | 0.097 / 0.102 | 7.40 / 6.65× | 3.72 / 3.06× | 4.01 / 2.86× | +0.00054 ± 0.00109 (+0.5σ) |
+| 4.0 | 0.099 / 0.102 | 7.28 / 6.66× | 3.62 / 3.46× | 3.71 / 3.36× | +0.00049 ± 0.00110 (+0.4σ) |
+
+Pairs are seed set 1000 / seed set 2000. Findings:
+
+- Every cut-off is unbiased at this precision (all within 1.4σ).
+- Variance falls as the cut-off rises up to about 2 and is flat from 2 to 4: the chains between
+  J · A = 1 and 2 are still worth sampling with MNEE, the ones beyond carry little. **The shipped
+  value 1.0 is not the best one**: 2.0 gives about 8% lower variance per sample (0.099 against
+  0.107, mean of the two seed sets) at the same cost.
+- The fresh seed set 2000 gives 2.67× at equal time at the shipped cut-off, below the 3.1–3.4×
+  first reported. The equal-time range is therefore quoted as 2.7–3.4× in this note.
 
 ### Validation
 
@@ -73,6 +100,7 @@ already close to zero. Leaving them to BSDF sampling is not free. Measured with 
 |---|---|
 | GPU roots vs f64 replica (14 fixed light points, floor point (0.3, 0, 0.1)) | identical root sets (2,2,2,2,2,2,2,2,0,2,2,2,2,2 roots) |
 | Same 14 light points at four floor points (0.3, 0.1), (0.1, −0.05), (−0.25, 0.2), (0.35, −0.2) | GPU root-count code equals the f64 replica's and the f32 replica's exactly at all four (per-point codes 4769846, 2391484, 4782896, 1062936); covers counts 0, 1 and 2 |
+| 68 floor points (the 4 above plus an 8 × 8 grid over x, z ∈ [−0.45, 0.45]) × 240 light points (the 14 above plus 226 random): 16 320 chains-per-pair counts, `tests/scripts/mnee_rootcheck` | GPU, f32 replica, f64 replica and a dense f64 ground truth (40 001 angles per pair, bisected, independent of the solver) agree on 16 208 pairs (7 811 with 0 roots, 2 217 with 1, 6 292 with 2), including the count of chains inside MNEE's domain. The other 112 are explained below; no missed and no doubled chain. Same result with the cut-off at 2.0 |
 | Mean roots per light sample, same point | GPU 1.853, f64 replica 1.837 (1.276 before silhouette recovery) |
 | Jacobian vs f64 central finite differences, 4 roots | agree to 5 significant digits (e.g. 1.31966 / 1.31966, 0.61238 / 0.61238) |
 | Unbiasedness, ROI mean, 16 × 512 spp chunks | baseline 0.54666 ± 0.00086; MNEE 0.54701 ± 0.00090 (difference +0.3σ) |
@@ -95,7 +123,9 @@ only. Equal time means floor(32 · t_baseline / t_technique) spp.
 
 MNEE costs about 2.1× the baseline per sample (the solver plus three visibility rays per chain).
 It removes about 85% of the variance per sample, so it wins by about 3.4× at equal time. Repeat runs of the same configuration give 3.1–3.4×: the time-matched spp is an integer (14 or 15), and the software-adapter timings vary by a few percent between runs. Quote the range, not the single figure. This is
-the measurable equal-time variance reduction the M6 acceptance criterion asks for. Path guiding
+the measurable equal-time variance reduction the M6 acceptance criterion asks for. The cut-off
+sweep above repeated this on fresh seeds and got 2.67–3.39× at equal time, so the range quoted
+for the shipped cut-off is 2.7–3.4×. Path guiding
 on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's gain.
 
 ### Hardware timing (iPhone GPU)
@@ -155,6 +185,16 @@ places in f32 does not guarantee that.
 - One sphere per chain: chains that pass through two spheres are not sampled by MNEE (BSDF
   sampling still finds them, at full weight).
 - Megakernel only; off in spectral mode, where dispersion splits wavelengths.
+- The solver skips the outermost 0.01% of the visible arc (phi_max carries a 1 − 1e−4 factor),
+  but the BSDF side does not know about that strip: it gives an in-domain chain there the MIS
+  weight that assumes MNEE could sample it, so that chain's energy is lost. The root check found
+  156 such chains among 16 320 pairs. They graze the sphere, so Fresnel reflects almost all their
+  light: together they carry 1.7e-7 of the caustic energy (f64), far below what the bias tests
+  can see. On the software adapter the GPU's `asin` overshoots by up to 3e-4 of the arc, so its
+  arc limit lies past the intended edge and it finds 112 of the 156 anyway (the 112 GPU-only
+  roots in the root check; each matches a real chain to within 1e-4 rad). A different GPU will
+  round differently. Not fixed: the effect is negligible, and an exact fix would test the chain's
+  angle against phi_max on the BSDF side too.
 - Timings in the equal-time table are from the software adapter. A hardware GPU changes the cost
   ratio, not the per-sample variance reduction; see the iPhone timing above.
 
