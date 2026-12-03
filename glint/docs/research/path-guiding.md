@@ -2,7 +2,7 @@
 
 Status: implemented, behind a toggle, and unbiased. On the `glass-water-caustic` scene it does
 **not** reduce variance: 0.93× at equal samples and 0.43× at equal time (higher variance than the
-baseline). Combined with manifold NEE it lowers MNEE's equal-time gain from 3.42× to 2.24×.
+baseline). Combined with manifold NEE it lowers MNEE's equal-time gain from about 3.4× to 2.24×.
 Toggle: `PathTracerOptions::guiding` (megakernel; off by default; not in spectral mode).
 Shader: `common/guide.wgsl` and the guiding branches of `kernels/pathtrace.wgsl`. Measurements:
 `glint-gpu/tests/caustic.rs`.

@@ -2,7 +2,7 @@
 
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
-the water sphere it cuts per-pixel variance **3.4× at equal time** and 6.5× at equal samples.
+the water sphere it cuts per-pixel variance **3.1–3.4× at equal time** and 6.5× at equal samples.
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
 
@@ -64,7 +64,7 @@ the last source of bias (below). The final design decides ownership from the cha
 owns a chain exactly when J · A_light < MNEE_JAC_MAX (= 1). Both strategies evaluate that test
 with the same function on the same chain. The BSDF side no longer re-solves, which is also
 cheaper. Near a fold J diverges, so the excluded chains are the ones where MNEE's MIS weight was
-already close to zero. Leaving them to BSDF sampling costs almost nothing in variance.
+already close to zero. Leaving them to BSDF sampling is not free. Measured with the threshold halved (MNEE_JAC_MAX = 0.5, which excludes more chains), per-sample variance rose from 0.105 to 0.125 (+19%) and the equal-time gain fell from 3.12× to 2.66× in the same run. The threshold of 1 was not tuned further; no run with a larger threshold was checked for bias, so the cost of the exclusion at threshold 1 is bounded only by the 0.5 measurement.
 
 ### Validation
 
@@ -92,7 +92,7 @@ only. Equal time means floor(32 · t_baseline / t_technique) spp.
 | MNEE + guiding, equal time | 11 | 0.303 | 0.094 | 0.0286 | 2.24× |
 
 MNEE costs about 2.1× the baseline per sample (the solver plus three visibility rays per chain).
-It removes about 85% of the variance per sample, so it wins by about 3.4× at equal time. This is
+It removes about 85% of the variance per sample, so it wins by about 3.4× at equal time. Repeat runs of the same configuration give 3.1–3.4×: the time-matched spp is an integer (14 or 15), and the software-adapter timings vary by a few percent between runs. Quote the range, not the single figure. This is
 the measurable equal-time variance reduction the M6 acceptance criterion asks for. Path guiding
 on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's gain.
 
