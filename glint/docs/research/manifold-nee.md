@@ -186,12 +186,40 @@ met by these experiments.
   4, residual 1, line search at least 1), removing the Jacobian's 4 would give at most about 1.7× per walk.
   The gap to the cosine baseline is about 3.5×, so the analytic Jacobian cannot close it on its own.
 
+## Table-seeded biased SMS (conditional result)
+
+Walks are seeded from solutions precomputed for a 9×9 grid of light points (128 unique solutions in total,
+found with 300 walks per grid point). Each light sample's walks start from its nearest grid point's
+solutions. Same floor point, 50k light samples per row; table build excluded from the per-sample time:
+
+| Sampler | Mean | Bias | Var/sample | Time/sample | var · t |
+|---|---|---|---|---|---|
+| Table-seeded, M=16 | 0.88983 | −0.0004 | 0.0043 | 104 µs | 4.4e-7 |
+| Table-seeded, M=64 | 0.88972 | −0.0005 | 0.0042 | 418 µs | 1.8e-6 |
+| Fresh-seeded, M=16 | 0.6445 | −0.246 | 0.155 | 391 µs | 6.1e-5 |
+| Fresh-seeded, M=64 | 0.8826 | −0.0076 | 0.0076 | 1554 µs | 1.2e-5 |
+
+Table build: 0.59 s for 81 grid points, excluded above.
+
+**Caveat, and why this is conditional.** The table depends on the shading point `x1`, so it must be rebuilt
+for each floor point. Amortising the build over N light samples at that point gives, with the measured
+numbers, time-weighted variance (var · total time) ≈ 4.5e-7 + 2.5e-3/N, against the cosine baseline's
+3.6e-6 (which does not depend on N). Taking N ≈ 64, the samples a renderer would typically take at one
+pixel, the table costs about 11× more than the baseline. It only wins for N of order 1000 at the current
+build cost. A cheaper build (fewer walks per grid point) or sharing one table across nearby shading points
+could change that. Neither has been measured.
+
+**Result.** The table-seeded sampler is unbiased within noise at both budgets and about 8× more efficient
+than the cosine baseline per sample, but only with the build cost amortised over about a thousand samples
+per shading point. At renderer-typical per-point counts it loses. This is the strongest manifold result so
+far and the first to beat the baseline at all, but it is not a practical win yet.
+
 ## Next steps
 
-- The remaining gap (about 3.5× at M=64) is set by walk cost per light sample, and the walk levers
-  tried so far do not close it. Recording M6 as a negative result on this scene is the honest reading of
-  the measurements. The alternative is a substantially different sampler or a GPU implementation, which
-  would need a new decision.
+- Measure the table build cost with fewer walks per grid point, and the bias when a table is shared across
+  nearby floor points. Both decide whether the amortised result holds at realistic samples per pixel.
+- If neither works, record M6 as a negative result: the table-seeded sampler only wins at unrealistically
+  high per-point sample counts.
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
