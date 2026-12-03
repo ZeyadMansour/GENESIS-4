@@ -42,8 +42,9 @@ pub const LIGHT_RADIANCE: f64 = 60.0;
 /// Maximum walks spent on the rediscovery count; truncation is a small bias, reported by callers.
 pub const MAX_REDISCOVERY_TRIALS: u32 = 10_000;
 
-const NEWTON_MAX_ITERS: usize = 40;
 const NEWTON_BACKTRACKS: usize = 12;
+/// Iteration cap for production walks: successes are kept, and failing walks stop early.
+const WALK_MAX_ITERS: usize = 10;
 const NEWTON_TOL: f64 = 1e-11;
 const FD_EPS: f64 = 1e-7;
 const SAME_SOLUTION_TOL: f64 = 1e-6;
@@ -254,9 +255,20 @@ pub fn walk_angle(x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
 
 /// Newton iteration on the sphere surfaces for the constraint `f`, from `seed`.
 pub fn walk_with(f: ConstraintFn, x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
+    walk_fwd(f, x1, y, seed, WALK_MAX_ITERS)
+}
+
+/// Newton walk with at most `max_iters` iterations.
+pub fn walk_capped(
+    f: ConstraintFn,
+    x1: V3,
+    y: V3,
+    seed: [V3; 2],
+    max_iters: usize,
+) -> Option<[V3; 2]> {
     let residual = |c: [f64; 4]| c.iter().map(|v| v * v).sum::<f64>().sqrt();
     let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
-    for _ in 0..NEWTON_MAX_ITERS {
+    for _ in 0..max_iters {
         let c = f(x1, x[0], x[1], y);
         let res = residual(c);
         if !res.is_finite() {
@@ -298,6 +310,63 @@ fn step_along(x: [V3; 2], delta: [f64; 4], alpha: f64) -> [V3; 2] {
             mul(add(mul(t3a, delta[2]), mul(t3b, delta[3])), alpha),
         )),
     ]
+}
+
+/// Forward-difference Jacobian (4 constraint evaluations instead of 8) for timing comparisons.
+#[allow(clippy::needless_range_loop)] // Each column index k drives one perturbation.
+fn jacobian_forward(f: ConstraintFn, x1: V3, x: [V3; 2], y: V3) -> Option<[[f64; 4]; 4]> {
+    let (t2a, t2b) = tangent_basis(x[0]);
+    let (t3a, t3b) = tangent_basis(x[1]);
+    let basis = [[t2a, t2b], [t3a, t3b]];
+    let c0 = f(x1, x[0], x[1], y);
+    let mut jac = [[0.0; 4]; 4];
+    for k in 0..4 {
+        let (i, j) = (k / 2, k % 2);
+        let mut xp = x;
+        xp[i] = project_to_sphere(add(x[i], mul(basis[i][j], FD_EPS)));
+        let cp = f(x1, xp[0], xp[1], y);
+        for r in 0..4 {
+            jac[r][k] = (cp[r] - c0[r]) / FD_EPS;
+        }
+    }
+    Some(jac)
+}
+
+/// Newton walk with a forward-difference Jacobian and an iteration cap (timing experiment).
+pub fn walk_fwd(
+    f: ConstraintFn,
+    x1: V3,
+    y: V3,
+    seed: [V3; 2],
+    max_iters: usize,
+) -> Option<[V3; 2]> {
+    let residual = |c: [f64; 4]| c.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
+    for _ in 0..max_iters {
+        let c = f(x1, x[0], x[1], y);
+        let res = residual(c);
+        if !res.is_finite() {
+            return None;
+        }
+        if res < NEWTON_TOL {
+            return valid_chain(x1, x, y).then_some(x);
+        }
+        let jac = jacobian_forward(f, x1, x, y)?;
+        let delta = solve4(jac, [-c[0], -c[1], -c[2], -c[3]])?;
+        let mut accepted = None;
+        let mut alpha = 1.0;
+        for _ in 0..NEWTON_BACKTRACKS {
+            let trial = step_along(x, delta, alpha);
+            let r_new = residual(f(x1, trial[0], trial[1], y));
+            if r_new.is_finite() && r_new < res {
+                accepted = Some(trial);
+                break;
+            }
+            alpha *= 0.5;
+        }
+        x = accepted?;
+    }
+    None
 }
 
 /// Physical validity: the chain enters the sphere at x2 and leaves at x3, and both
@@ -928,7 +997,7 @@ mod checks {
                 let seed = sample_seed(&mut rng, x1, y);
                 let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
                 let mut outcome = 1usize;
-                for _ in 0..NEWTON_MAX_ITERS {
+                for _ in 0..40 {
                     let c = f(x1, x[0], x[1], y);
                     let res = c.iter().map(|v| v * v).sum::<f64>().sqrt();
                     if !res.is_finite() {
@@ -1084,6 +1153,178 @@ mod checks {
             100.0 * solvable as f64 / lights as f64,
             100.0 * solvable_hits as f64 / (solvable.max(1) * per) as f64,
             100.0 * total_hits as f64 / (lights * per) as f64
+        );
+    }
+
+    /// Chord variant of the Newton walk: the Jacobian is evaluated once at the seed and reused for
+    /// every iteration. Cheaper per iteration, at the cost of slower convergence.
+    pub fn walk_chord(f: ConstraintFn, x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
+        let residual = |c: [f64; 4]| c.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
+        let jac = jacobian_vertices(f, x1, x, y)?;
+        for _ in 0..40 {
+            let c = f(x1, x[0], x[1], y);
+            let res = residual(c);
+            if !res.is_finite() {
+                return None;
+            }
+            if res < NEWTON_TOL {
+                return valid_chain(x1, x, y).then_some(x);
+            }
+            let delta = solve4(jac, [-c[0], -c[1], -c[2], -c[3]])?;
+            let mut accepted = None;
+            let mut alpha = 1.0;
+            for _ in 0..NEWTON_BACKTRACKS {
+                let trial = step_along(x, delta, alpha);
+                let r_new = residual(f(x1, trial[0], trial[1], y));
+                if r_new.is_finite() && r_new < res {
+                    accepted = Some(trial);
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            x = accepted?;
+        }
+        None
+    }
+
+    /// Success rate and time per walk: full Newton (with FD Jacobian each iteration) against the
+    /// chord variant, on identical seeds, for the angle-difference constraint.
+    #[test]
+    #[ignore]
+    fn walk_cost_newton_vs_chord() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 50_000usize;
+        let mut rng = Rng::new(21);
+        let mut cases = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let seed = sample_seed(&mut rng, x1, y);
+            cases.push((y, seed));
+        }
+        let t0 = Instant::now();
+        let newton_ok = cases
+            .iter()
+            .filter(|(y, seed)| walk_angle(x1, *y, *seed).is_some())
+            .count();
+        let t_newton = t0.elapsed().as_secs_f64() / n as f64;
+        let t0 = Instant::now();
+        let chord_ok = cases
+            .iter()
+            .filter(|(y, seed)| walk_chord(constraint_angle, x1, *y, *seed).is_some())
+            .count();
+        let t_chord = t0.elapsed().as_secs_f64() / n as f64;
+        eprintln!(
+            "newton: success {:.2}% {:.2} µs/walk | chord: success {:.2}% {:.2} µs/walk",
+            100.0 * newton_ok as f64 / n as f64,
+            t_newton * 1e6,
+            100.0 * chord_ok as f64 / n as f64,
+            t_chord * 1e6
+        );
+    }
+
+    /// Walk success and cost against the Newton iteration cap, angle-difference constraint.
+    #[test]
+    #[ignore]
+    fn walk_cost_vs_iteration_cap() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 50_000usize;
+        let mut rng = Rng::new(21);
+        let mut cases = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let seed = sample_seed(&mut rng, x1, y);
+            cases.push((y, seed));
+        }
+        for cap in [6usize, 10, 15, 20, 40] {
+            let t0 = Instant::now();
+            let ok = cases
+                .iter()
+                .filter(|(y, seed)| walk_capped(constraint_angle, x1, *y, *seed, cap).is_some())
+                .count();
+            let t = t0.elapsed().as_secs_f64() / n as f64;
+            eprintln!(
+                "cap {cap:>2}: success {:.2}% {:.2} µs/walk | success per µs {:.4}",
+                100.0 * ok as f64 / n as f64,
+                t * 1e6,
+                (ok as f64 / n as f64) / (t * 1e6)
+            );
+        }
+    }
+
+    /// Central vs forward Jacobian at iteration cap 10: success and cost per walk.
+    #[test]
+    #[ignore]
+    fn walk_cost_forward_vs_central() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 50_000usize;
+        let mut rng = Rng::new(21);
+        let mut cases = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let seed = sample_seed(&mut rng, x1, y);
+            cases.push((y, seed));
+        }
+        let t0 = Instant::now();
+        let c_ok = cases
+            .iter()
+            .filter(|(y, seed)| walk_capped(constraint_angle, x1, *y, *seed, 10).is_some())
+            .count();
+        let tc = t0.elapsed().as_secs_f64() / n as f64;
+        let t0 = Instant::now();
+        let f_ok = cases
+            .iter()
+            .filter(|(y, seed)| walk_fwd(constraint_angle, x1, *y, *seed, 10).is_some())
+            .count();
+        let tf = t0.elapsed().as_secs_f64() / n as f64;
+        eprintln!(
+            "central cap10: {:.2}% {:.2} µs | forward cap10: {:.2}% {:.2} µs | successes per µs: central {:.4}, forward {:.4}",
+            100.0 * c_ok as f64 / n as f64,
+            tc * 1e6,
+            100.0 * f_ok as f64 / n as f64,
+            tf * 1e6,
+            (c_ok as f64 / n as f64) / (tc * 1e6),
+            (f_ok as f64 / n as f64) / (tf * 1e6)
+        );
+    }
+
+    /// Equal-time check of the biased estimator at M=64 with the angle-difference constraint and
+    /// the production walk (forward Jacobian, cap 10), against the brute-force reference.
+    #[test]
+    #[ignore]
+    fn biased_m64_equal_time_production_walk() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let albedo = 0.8;
+        let n = 100_000usize;
+        let reference = 0.89026;
+        let mut rng = Rng::new(102);
+        let t0 = Instant::now();
+        let b: Vec<f64> = (0..n)
+            .map(|_| brute_force_estimate(&mut rng, x1, albedo))
+            .collect();
+        let t_b = t0.elapsed().as_secs_f64() / n as f64;
+        let (_, vb) = stats(&b);
+        let mut rng = Rng::new(264);
+        let t0 = Instant::now();
+        let m: Vec<f64> = (0..n)
+            .map(|_| mnee_biased_with(constraint_angle, &mut rng, x1, albedo, 64))
+            .collect();
+        let t_m = t0.elapsed().as_secs_f64() / n as f64;
+        let (mm, vm) = stats(&m);
+        eprintln!(
+            "brute: var {vb:.3} t {:.2} µs var·t {:.3e} | angle biased M=64 (production walk): mean {mm:.5} (bias {:+.5}) var {vm:.4} t {:.2} µs var·t {:.3e} | brute/this {:.3}",
+            t_b * 1e6,
+            vb * t_b,
+            mm - reference,
+            t_m * 1e6,
+            vm * t_m,
+            (vb * t_b) / (vm * t_m)
         );
     }
 }
