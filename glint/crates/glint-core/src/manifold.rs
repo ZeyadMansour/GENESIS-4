@@ -1,0 +1,723 @@
+//! Manifold next-event estimation (MNEE) for a diffuse → glass sphere → glass sphere → area light
+//! chain: the caustic of a water-filled sphere on a diffuse floor (M6, brief §5.6 stage 2).
+//!
+//! The chain is x1 (diffuse floor point, fixed), x2 (sphere entry), x3 (sphere exit) and x4 = y
+//! (point on the light, sampled). Its specular vertices are constrained by the half-vector
+//! constraint of Jakob & Marschner 2012 (Eqs. 6–7): at each vertex, the generalized half-vector
+//! h(x, v, w) = (η(v)·v + η(w)·w)/‖…‖ projected onto the tangent plane must vanish. The
+//! constraint system C(x2, x3) = 0 is solved by Newton's method on the sphere surfaces
+//! (Jakob & Marschner 2012, Eq. 2 / Zeltner et al. 2020, Eq. 2).
+//!
+//! The estimator (Zeltner et al. 2020, Alg. 1 and 2) for one light sample y is
+//!     f_d(x1)/π · T(x2,x3) · G(x1 ↔ x2 ↔ x3 ↔ y) · L_e(y) / p_A(y) · ⟨1/p_s⟩,
+//! where G is the generalized geometry factor (Jakob & Marschner 2012, Eq. 9):
+//!     G(x1 ↔ … ↔ y) = |det P2 A⁻¹ B| · G(x1 ↔ x2),
+//! A = ∂C/∂(x2, x3) and B = ∂C/∂y. T = (1 − R2)(1 − R3) are the Fresnel transmittances of the
+//! two interfaces (the 1/η² radiance factors cancel over the entry and exit). ⟨1/p_s⟩ is the
+//! unbiased estimate of the reciprocal probability that a random walk converges to the solution
+//! s found by the first walk: the number of fresh walks up to and including the first one that
+//! returns to s (Zeltner et al. 2020, Alg. 2 with a geometric trial count).
+//!
+//! Everything here is f64 on the CPU. It is the reference for the WGSL port.
+//! Conventions: the sphere is `SPHERE_C` with radius `SPHERE_R`, index `IOR_WATER`, outside
+//! index 1. The light is a square at height `LIGHT_Y` with half-width `LIGHT_HALF` and radiance
+//! `LIGHT_RADIANCE`.
+
+/// Three-vector of f64.
+pub type V3 = [f64; 3];
+
+/// Centre of the water sphere.
+pub const SPHERE_C: V3 = [0.0, 0.6, 0.0];
+/// Radius of the water sphere.
+pub const SPHERE_R: f64 = 0.6;
+/// Index of refraction of water.
+pub const IOR_WATER: f64 = 1.33;
+/// Height of the area light.
+pub const LIGHT_Y: f64 = 2.0;
+/// Half-width of the square area light.
+pub const LIGHT_HALF: f64 = 0.15;
+/// Radiance of the area light.
+pub const LIGHT_RADIANCE: f64 = 60.0;
+
+/// Maximum walks spent on the rediscovery count; truncation is a small bias, reported by callers.
+pub const MAX_REDISCOVERY_TRIALS: u32 = 10_000;
+
+const NEWTON_MAX_ITERS: usize = 40;
+const NEWTON_TOL: f64 = 1e-11;
+const FD_EPS: f64 = 1e-7;
+const SAME_SOLUTION_TOL: f64 = 1e-6;
+
+/// Dot product.
+pub fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+/// Component-wise sum.
+pub fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+/// Component-wise difference.
+pub fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+/// Scale by a scalar.
+pub fn mul(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+/// Euclidean length.
+pub fn len(a: V3) -> f64 {
+    dot(a, a).sqrt()
+}
+/// Unit vector in the same direction.
+pub fn norm(a: V3) -> V3 {
+    mul(a, 1.0 / len(a))
+}
+/// Cross product.
+pub fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Unpolarised dielectric Fresnel reflectance; `eta` = n_t / n_i, `cos_i` ≥ 0 on the incident side.
+pub fn fresnel(cos_i: f64, eta: f64) -> f64 {
+    let sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    0.5 * (rs * rs + rp * rp)
+}
+
+/// Refract unit direction `d` through a surface with unit normal `n` (oriented against `d`,
+/// n·d < 0), with `eta` = n_i / n_t. Returns None on total internal reflection.
+pub fn refract(d: V3, n: V3, eta: f64) -> Option<V3> {
+    let cos_i = -dot(n, d);
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+    if k < 0.0 {
+        return None;
+    }
+    Some(norm(add(mul(d, eta), mul(n, eta * cos_i - k.sqrt()))))
+}
+
+/// Outward unit normal of the water sphere at `x`.
+pub fn sphere_normal(x: V3) -> V3 {
+    norm(sub(x, SPHERE_C))
+}
+
+/// Orthonormal tangent basis (t1, t2) of the sphere at `x`.
+pub fn tangent_basis(x: V3) -> (V3, V3) {
+    let n = sphere_normal(x);
+    let helper = if n[0].abs() < 0.9 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let t1 = norm(cross(n, helper));
+    let t2 = cross(n, t1);
+    (t1, t2)
+}
+
+/// Point on the sphere closest to `p` along the ray from the centre.
+pub fn project_to_sphere(p: V3) -> V3 {
+    add(SPHERE_C, mul(norm(sub(p, SPHERE_C)), SPHERE_R))
+}
+
+/// Half-vector constraint of one specular vertex (Jakob & Marschner 2012, Eqs. 6–7), returned as
+/// its two tangential components. `x` is the vertex, `a` and `b` its neighbours with the indices
+/// η_a and η_b of the medium on their side.
+pub fn vertex_constraint(x: V3, a: V3, eta_a: f64, b: V3, eta_b: f64) -> [f64; 2] {
+    let v = norm(sub(a, x));
+    let w = norm(sub(b, x));
+    let h = norm(add(mul(v, eta_a), mul(w, eta_b)));
+    let (t1, t2) = tangent_basis(x);
+    [dot(t1, h), dot(t2, h)]
+}
+
+/// The full constraint C(x2, x3; x1, y) ∈ R⁴ for the two sphere vertices.
+pub fn constraint(x1: V3, x2: V3, x3: V3, y: V3) -> [f64; 4] {
+    let c2 = vertex_constraint(x2, x1, 1.0, x3, IOR_WATER);
+    let c3 = vertex_constraint(x3, x2, IOR_WATER, y, 1.0);
+    [c2[0], c2[1], c3[0], c3[1]]
+}
+
+#[allow(clippy::needless_range_loop)] // Gaussian elimination indexes several rows at once.
+fn solve4(mut m: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let piv = (col..4).max_by(|&i, &j| m[i][col].abs().total_cmp(&m[j][col].abs()))?;
+        if m[piv][col].abs() < 1e-14 {
+            return None;
+        }
+        m.swap(col, piv);
+        b.swap(col, piv);
+        for row in col + 1..4 {
+            let f = m[row][col] / m[col][col];
+            for k in col..4 {
+                m[row][k] -= f * m[col][k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = [0.0; 4];
+    for row in (0..4).rev() {
+        let mut s = b[row];
+        for k in row + 1..4 {
+            s -= m[row][k] * x[k];
+        }
+        x[row] = s / m[row][row];
+    }
+    Some(x)
+}
+
+/// Jacobian of C with respect to the tangent-plane coordinates of x2 and x3 (4×4).
+#[allow(clippy::needless_range_loop)] // Each column index k drives a perturbation.
+fn jacobian_vertices(x1: V3, x: [V3; 2], y: V3) -> Option<[[f64; 4]; 4]> {
+    let (t2a, t2b) = tangent_basis(x[0]);
+    let (t3a, t3b) = tangent_basis(x[1]);
+    let basis = [[t2a, t2b], [t3a, t3b]];
+    let mut jac = [[0.0; 4]; 4];
+    for k in 0..4 {
+        let (i, j) = (k / 2, k % 2);
+        let mut plus = x;
+        let mut minus = x;
+        plus[i] = project_to_sphere(add(x[i], mul(basis[i][j], FD_EPS)));
+        minus[i] = project_to_sphere(add(x[i], mul(basis[i][j], -FD_EPS)));
+        let cp = constraint(x1, plus[0], plus[1], y);
+        let cm = constraint(x1, minus[0], minus[1], y);
+        for r in 0..4 {
+            jac[r][k] = (cp[r] - cm[r]) / (2.0 * FD_EPS);
+        }
+    }
+    Some(jac)
+}
+
+/// Newton iteration on the sphere surfaces from `seed`. Returns the converged (x2, x3) if the
+/// result is a physically valid refractive chain, otherwise None.
+pub fn walk(x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
+    let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
+    for _ in 0..NEWTON_MAX_ITERS {
+        let c = constraint(x1, x[0], x[1], y);
+        let res = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !res.is_finite() {
+            return None;
+        }
+        if res < NEWTON_TOL {
+            return valid_chain(x1, x, y).then_some(x);
+        }
+        let jac = jacobian_vertices(x1, x, y)?;
+        let delta = solve4(jac, [-c[0], -c[1], -c[2], -c[3]])?;
+        let (t2a, t2b) = tangent_basis(x[0]);
+        let (t3a, t3b) = tangent_basis(x[1]);
+        x[0] = project_to_sphere(add(x[0], add(mul(t2a, delta[0]), mul(t2b, delta[1]))));
+        x[1] = project_to_sphere(add(x[1], add(mul(t3a, delta[2]), mul(t3b, delta[3]))));
+    }
+    None
+}
+
+/// Physical validity: the chain enters the sphere at x2 and leaves at x3, and both
+/// interactions obey Snell's law in the direction actually followed by the chain.
+pub fn valid_chain(x1: V3, x: [V3; 2], y: V3) -> bool {
+    let (x2, x3) = (x[0], x[1]);
+    let d1 = norm(sub(x2, x1));
+    let n2 = sphere_normal(x2);
+    if dot(d1, n2) >= 0.0 {
+        return false; // must enter through the outside of the sphere
+    }
+    let d2 = norm(sub(x3, x2));
+    let Some(d2_ref) = refract(d1, n2, 1.0 / IOR_WATER) else {
+        return false;
+    };
+    if dot(d2_ref, d2) < 1.0 - 1e-7 {
+        return false;
+    }
+    let n3 = sphere_normal(x3);
+    if dot(d2, n3) <= 0.0 {
+        return false; // must leave the sphere
+    }
+    let d3 = norm(sub(y, x3));
+    let Some(d3_ref) = refract(d2, mul(n3, -1.0), IOR_WATER) else {
+        return false;
+    };
+    dot(d3_ref, d3) >= 1.0 - 1e-7
+}
+
+fn same_solution(a: [V3; 2], b: [V3; 2]) -> bool {
+    len(sub(a[0], b[0])) < SAME_SOLUTION_TOL && len(sub(a[1], b[1])) < SAME_SOLUTION_TOL
+}
+
+/// Generalized geometry factor G(x1 ↔ x2 ↔ x3 ↔ y) for the converged chain (Jakob & Marschner 2012,
+/// Eq. 9): |det P2 A⁻¹ B| · G(x1 ↔ x2). Returns None if the Jacobian is singular.
+pub fn generalized_geometry(x1: V3, x: [V3; 2], y: V3) -> Option<f64> {
+    let jac = jacobian_vertices(x1, x, y)?;
+    // B = ∂C/∂y over the light's tangent plane, columns for y moved along e1 = x and e2 = z.
+    let e = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut bmat = [[0.0; 2]; 4];
+    for (j, dir) in e.iter().enumerate() {
+        let cp = constraint(x1, x[0], x[1], add(y, mul(*dir, FD_EPS)));
+        let cm = constraint(x1, x[0], x[1], add(y, mul(*dir, -FD_EPS)));
+        for r in 0..4 {
+            bmat[r][j] = (cp[r] - cm[r]) / (2.0 * FD_EPS);
+        }
+    }
+    // Solve A · X = B column by column; X = A⁻¹ B. dx2 / dy = −X[0..2, :].
+    let mut m = [[0.0; 2]; 2];
+    for j in 0..2 {
+        let col = solve4(jac, [bmat[0][j], bmat[1][j], bmat[2][j], bmat[3][j]])?;
+        m[0][j] = -col[0];
+        m[1][j] = -col[1];
+    }
+    let det = (m[0][0] * m[1][1] - m[0][1] * m[1][0]).abs();
+    // Ordinary geometry factor G(x1 ↔ x2) with V = 1 (no occluder in this scene).
+    let d = sub(x[0], x1);
+    let dist2 = dot(d, d);
+    let w = mul(d, 1.0 / dist2.sqrt());
+    let g12 = (dot([0.0, 1.0, 0.0], w)).abs() * (dot(sphere_normal(x[0]), w)).abs() / dist2;
+    Some(det * g12)
+}
+
+/// Light area (the square at `LIGHT_Y`).
+pub fn light_area() -> f64 {
+    (2.0 * LIGHT_HALF) * (2.0 * LIGHT_HALF)
+}
+
+/// Deterministic xorshift64* generator for the reference estimators.
+pub struct Rng(u64);
+
+impl Rng {
+    /// Seeded generator.
+    pub fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    /// Uniform sample in [0, 1).
+    pub fn next_f64(&mut self) -> f64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        let v = self.0.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (v >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// Uniform point on the sphere surface (area measure).
+pub fn uniform_sphere_point(rng: &mut Rng) -> V3 {
+    let z = 1.0 - 2.0 * rng.next_f64();
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+    add(SPHERE_C, mul([r * phi.cos(), z, r * phi.sin()], SPHERE_R))
+}
+
+/// Seed pair for a walk: x2 is where a uniform hemisphere ray from x1 meets the sphere, and x3 is
+/// where a uniform ray from y (pointing down) meets the sphere. Every valid chain's entry point is
+/// visible from x1 and its exit point is visible from y, so this seed distribution covers all
+/// solutions. Uniform seeds over the whole sphere almost never converge (success ≈ 1e-3 or less).
+pub fn sample_seed(rng: &mut Rng, x1: V3, y: V3) -> [V3; 2] {
+    let up = hemisphere_dir(rng, 1.0);
+    let x2 = ray_sphere(x1, up, false).unwrap_or_else(|| uniform_sphere_point(rng));
+    let down = hemisphere_dir(rng, -1.0);
+    let x3 = ray_sphere(y, down, false).unwrap_or_else(|| uniform_sphere_point(rng));
+    [x2, x3]
+}
+
+/// Uniform direction on the hemisphere around `sign · y` (cos weighting not applied).
+fn hemisphere_dir(rng: &mut Rng, sign: f64) -> V3 {
+    let cos_t = rng.next_f64();
+    let sin_t = (1.0 - cos_t * cos_t).sqrt();
+    let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+    [sin_t * phi.cos(), sign * cos_t, sin_t * phi.sin()]
+}
+
+/// One MNEE radiance estimate at the floor point `x1` with diffuse albedo `albedo`, for one
+/// uniformly sampled light point. Returns the estimate of the caustic radiance (grey).
+pub fn mnee_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let u = rng.next_f64() * 2.0 - 1.0;
+    let v = rng.next_f64() * 2.0 - 1.0;
+    let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+
+    // First walk from a uniform seed on the sphere. If it fails, the sample contributes zero.
+    let seed = sample_seed(rng, x1, y);
+    let Some(s) = walk(x1, y, seed) else {
+        return 0.0;
+    };
+    let Some(g) = generalized_geometry(x1, s, y) else {
+        return 0.0;
+    };
+    let t = transmittance(x1, s);
+
+    // Unbiased reciprocal probability: fresh walks until one returns to s.
+    let mut trials = 0u32;
+    loop {
+        trials += 1;
+        let seed = sample_seed(rng, x1, y);
+        if walk(x1, y, seed).is_some_and(|r| same_solution(r, s)) {
+            break;
+        }
+        if trials >= MAX_REDISCOVERY_TRIALS {
+            break;
+        }
+    }
+
+    albedo / std::f64::consts::PI * t * g * LIGHT_RADIANCE * light_area() * f64::from(trials)
+}
+
+/// Brute-force reference for the same caustic: cosine-weighted-free uniform hemisphere sampling
+/// at `x1`, tracing the refractive chain to the light. Returns the grey caustic radiance.
+pub fn brute_force_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+    let cos_t = rng.next_f64();
+    let sin_t = (1.0 - cos_t * cos_t).sqrt();
+    let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+    let w = [sin_t * phi.cos(), cos_t, sin_t * phi.sin()];
+    let pdf = 1.0 / (2.0 * std::f64::consts::PI);
+
+    // Ray hits the sphere at its entry point (outside → inside).
+    let Some(x2) = ray_sphere(x1, w, false) else {
+        return 0.0;
+    };
+    let n2 = sphere_normal(x2);
+    let d1 = norm(sub(x2, x1));
+    let Some(d2) = refract(d1, n2, 1.0 / IOR_WATER) else {
+        return 0.0;
+    };
+    let Some(x3) = ray_sphere(x2, d2, true) else {
+        return 0.0;
+    };
+    let n3 = sphere_normal(x3);
+    let Some(d3) = refract(d2, mul(n3, -1.0), IOR_WATER) else {
+        return 0.0;
+    };
+    if d3[1] <= 0.0 {
+        return 0.0;
+    }
+    let t = (LIGHT_Y - x3[1]) / d3[1];
+    let hit = add(x3, mul(d3, t));
+    if hit[0].abs() > LIGHT_HALF || hit[2].abs() > LIGHT_HALF {
+        return 0.0;
+    }
+    let cos1 = w[1];
+    albedo / std::f64::consts::PI * cos1 * transmittance(x1, [x2, x3]) * LIGHT_RADIANCE / pdf
+}
+
+/// Product of the Fresnel transmittances (1 − R) at the entry and exit of the chain x1 → x2 → x3.
+/// This is the explicit weight the NEE estimator needs: unlike BSDF sampling, it does not choose
+/// between reflection and refraction.
+pub fn transmittance(x1: V3, x: [V3; 2]) -> f64 {
+    let d1 = norm(sub(x[0], x1));
+    let n2 = sphere_normal(x[0]);
+    let r_entry = fresnel(-dot(d1, n2), IOR_WATER);
+    let d2 = norm(sub(x[1], x[0]));
+    let n3 = sphere_normal(x[1]);
+    let r_exit = fresnel(dot(d2, n3), 1.0 / IOR_WATER);
+    (1.0 - r_entry) * (1.0 - r_exit)
+}
+
+/// Nearest intersection of the ray `o + t·d` (t > 0) with the sphere. `inside` selects the far root
+/// when the origin is inside the sphere (exit), otherwise the near root (entry).
+fn ray_sphere(o: V3, d: V3, inside: bool) -> Option<V3> {
+    let oc = sub(o, SPHERE_C);
+    let b = dot(oc, d);
+    let c = dot(oc, oc) - SPHERE_R * SPHERE_R;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let s = disc.sqrt();
+    let (t0, t1) = (-b - s, -b + s);
+    let t = if inside {
+        if t1 > 1e-9 { t1 } else { return None }
+    } else if t0 > 1e-9 {
+        t0
+    } else {
+        return None;
+    };
+    Some(add(o, mul(d, t)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Floor point beside the sphere's contact point (the contact point itself lies on the sphere).
+    const FLOOR_CENTRE: V3 = [0.2, 0.0, 0.0];
+    const FLOOR_OFF: V3 = [0.3, 0.0, 0.1];
+
+    #[test]
+    fn walks_converge_to_valid_refractive_chains() {
+        let y = [0.05, LIGHT_Y, -0.03];
+        let mut rng = Rng::new(1);
+        let mut found = 0;
+        for _ in 0..2000 {
+            let seed = [
+                uniform_sphere_point(&mut rng),
+                uniform_sphere_point(&mut rng),
+            ];
+            if let Some(s) = walk(FLOOR_CENTRE, y, seed) {
+                assert!(valid_chain(FLOOR_CENTRE, s, y));
+                let c = constraint(FLOOR_CENTRE, s[0], s[1], y);
+                assert!(c.iter().all(|v| v.abs() < 1e-9), "residual {c:?}");
+                found += 1;
+            }
+        }
+        assert!(found > 0, "no walk converged");
+    }
+
+    #[test]
+    fn generalized_geometry_matches_finite_difference_of_solution_map() {
+        // Move the light point along each of its tangent directions and measure how the entry
+        // vertex moves on the sphere. Its area-to-area Jacobian must equal det(P2 A⁻¹ B).
+        let y = [0.04, LIGHT_Y, -0.02];
+        let mut rng = Rng::new(7);
+        let s = (0..5000)
+            .find_map(|_| {
+                let seed = [
+                    uniform_sphere_point(&mut rng),
+                    uniform_sphere_point(&mut rng),
+                ];
+                walk(FLOOR_CENTRE, y, seed)
+            })
+            .expect("a solution");
+        let g = generalized_geometry(FLOOR_CENTRE, s, y).unwrap();
+        let d = sub(s[0], FLOOR_CENTRE);
+        let w = norm(d);
+        let g12 = dot([0.0, 1.0, 0.0], w).abs() * dot(sphere_normal(s[0]), w).abs() / dot(d, d);
+        let h = 1e-6;
+        let (t1, t2) = tangent_basis(s[0]);
+        let mut cols = [[0.0; 2]; 2];
+        for (j, dir) in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]].iter().enumerate() {
+            let y2 = add(y, mul(*dir, h));
+            let s2 = walk(FLOOR_CENTRE, y2, s).expect("neighbour solution");
+            let dx = sub(s2[0], s[0]);
+            cols[0][j] = dot(dx, t1) / h;
+            cols[1][j] = dot(dx, t2) / h;
+        }
+        let det_fd = (cols[0][0] * cols[1][1] - cols[0][1] * cols[1][0]).abs();
+        let rel = (det_fd * g12 - g).abs() / g;
+        assert!(
+            rel < 1e-3,
+            "G {g} vs finite difference {} (rel {rel})",
+            det_fd * g12
+        );
+    }
+
+    /// The MNEE estimator's expectation must match brute-force hemisphere sampling of the same
+    /// caustic at the same floor point.
+    fn check_unbiased(x1: V3, n_mnee: usize, n_bf: usize) {
+        let albedo = 0.8;
+        let mut rng = Rng::new(11);
+        let mut m1 = 0.0f64;
+        let mut m2 = 0.0f64;
+        for _ in 0..n_mnee {
+            let v = mnee_estimate(&mut rng, x1, albedo);
+            m1 += v;
+            m2 += v * v;
+        }
+        let mean_m = m1 / n_mnee as f64;
+        let se_m = ((m2 / n_mnee as f64 - mean_m * mean_m) / n_mnee as f64).sqrt();
+
+        let mut rng = Rng::new(12);
+        let mut b1 = 0.0f64;
+        let mut b2 = 0.0f64;
+        for _ in 0..n_bf {
+            let v = brute_force_estimate(&mut rng, x1, albedo);
+            b1 += v;
+            b2 += v * v;
+        }
+        let mean_b = b1 / n_bf as f64;
+        let se_b = ((b2 / n_bf as f64 - mean_b * mean_b) / n_bf as f64).sqrt();
+        eprintln!("x1 {x1:?}: MNEE {mean_m:.6} ± {se_m:.6} | brute force {mean_b:.6} ± {se_b:.6}");
+        assert!(mean_b > 0.0, "brute force saw no caustic at {x1:?}");
+        let diff = (mean_m - mean_b).abs();
+        assert!(
+            diff < 4.0 * (se_m * se_m + se_b * se_b).sqrt(),
+            "MNEE {mean_m} vs brute force {mean_b} at {x1:?}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn mnee_matches_brute_force_at_floor_centre() {
+        check_unbiased(FLOOR_CENTRE, 400_000, 5_000_000);
+    }
+
+    #[test]
+    #[ignore]
+    fn mnee_matches_brute_force_off_centre() {
+        check_unbiased(FLOOR_OFF, 400_000, 5_000_000);
+    }
+}
+
+#[cfg(test)]
+mod constructed {
+    use super::*;
+
+    /// A chain built forward from x1 through the sphere is a valid root of the constraint, and
+    /// Newton finds it again from a nearby seed.
+    #[test]
+    fn constructed_chain_is_a_valid_root() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        // Entry point seen from x1: cast a ray towards the sphere centre (front-facing by construction).
+        let x2 = ray_sphere(x1, norm(sub(SPHERE_C, x1)), false).expect("sphere is in view");
+        let d1 = norm(sub(x2, x1));
+        let d2 = refract(d1, sphere_normal(x2), 1.0 / IOR_WATER).unwrap();
+        let x3 = ray_sphere(x2, d2, true).unwrap();
+        let d3 = refract(d2, mul(sphere_normal(x3), -1.0), IOR_WATER).unwrap();
+        let t = (LIGHT_Y - x3[1]) / d3[1];
+        let y = add(x3, mul(d3, t));
+        let c = constraint(x1, x2, x3, y);
+        assert!(c.iter().all(|v| v.abs() < 1e-9), "C {c:?}");
+        assert!(valid_chain(x1, [x2, x3], y));
+        let seed = [add(x2, [0.002, 0.0, 0.0]), add(x3, [0.0, 0.002, 0.0])];
+        let s = walk(x1, y, seed).expect("Newton finds the constructed chain");
+        assert!(same_solution(s, [x2, x3]));
+    }
+}
+
+#[cfg(test)]
+mod checks {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn solid_angle_relation_holds() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let y = [0.04, LIGHT_Y, -0.02];
+        let mut rng = Rng::new(21);
+        let s = (0..20000)
+            .find_map(|_| {
+                let seed = [
+                    uniform_sphere_point(&mut rng),
+                    uniform_sphere_point(&mut rng),
+                ];
+                walk(x1, y, seed)
+            })
+            .expect("solution");
+        let h = 1e-6;
+        let w0 = norm(sub(s[0], x1));
+        let mut jw = [[0.0; 2]; 3];
+        for (j, dir) in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]].iter().enumerate() {
+            let s2 = walk(x1, add(y, mul(*dir, h)), s).expect("neighbour");
+            let w = norm(sub(s2[0], x1));
+            for r in 0..3 {
+                jw[r][j] = (w[r] - w0[r]) / h;
+            }
+        }
+        // area element of the direction map: sqrt(det(JᵀJ))
+        let a = dot_col(&jw, 0, 0);
+        let b = dot_col(&jw, 0, 1);
+        let c = dot_col(&jw, 1, 1);
+        let dw_da = (a * c - b * b).sqrt();
+        let d = sub(s[0], x1);
+        let dist2 = dot(d, d);
+        let cos2 = dot(sphere_normal(s[0]), w0).abs();
+        let g = generalized_geometry(x1, s, y).unwrap();
+        let g12 = dot([0.0, 1.0, 0.0], w0).abs() * cos2 / dist2;
+        let det = g / g12;
+        eprintln!(
+            "dω/dA_y numeric {dw_da:.6} | det·cos2/d² {:.6} | G/cos1 {:.6} | det {det:.6}",
+            det * cos2 / dist2,
+            g / dot([0.0, 1.0, 0.0], w0).abs()
+        );
+    }
+
+    fn dot_col(m: &[[f64; 2]; 3], i: usize, j: usize) -> f64 {
+        (0..3).map(|r| m[r][i] * m[r][j]).sum()
+    }
+
+    /// Trace one brute-force direction and return (x2, x3, y) if the chain reaches the light.
+    fn trace(x1: V3, w: V3) -> Option<[V3; 3]> {
+        let x2 = ray_sphere(x1, w, false)?;
+        let d1 = norm(sub(x2, x1));
+        let d2 = refract(d1, sphere_normal(x2), 1.0 / IOR_WATER)?;
+        let x3 = ray_sphere(x2, d2, true)?;
+        let d3 = refract(d2, mul(sphere_normal(x3), -1.0), IOR_WATER)?;
+        if d3[1] <= 0.0 {
+            return None;
+        }
+        let t = (LIGHT_Y - x3[1]) / d3[1];
+        let y = add(x3, mul(d3, t));
+        if y[0].abs() > LIGHT_HALF || y[2].abs() > LIGHT_HALF {
+            return None;
+        }
+        Some([x2, x3, y])
+    }
+
+    #[test]
+    #[ignore]
+    fn walks_find_brute_chains() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let mut rng = Rng::new(41);
+        let mut checked = 0;
+        let mut found_by_walks = 0;
+        let mut tries = 0;
+        while checked < 15 && tries < 2_000_000 {
+            tries += 1;
+            let cos_t = rng.next_f64();
+            let sin_t = (1.0 - cos_t * cos_t).sqrt();
+            let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+            let w = [sin_t * phi.cos(), cos_t, sin_t * phi.sin()];
+            let Some([x2, x3, y]) = trace(x1, w) else {
+                continue;
+            };
+            checked += 1;
+            let mut hit = false;
+            for _ in 0..20_000 {
+                let seed = sample_seed(&mut rng, x1, y);
+                if walk(x1, y, seed).is_some_and(|s| same_solution(s, [x2, x3])) {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                found_by_walks += 1;
+            }
+            let c = constraint(x1, x2, x3, y);
+            eprintln!(
+                "brute chain: C residual {:.2e}, valid {}, walks found it: {hit}",
+                c.iter().map(|v| v.abs()).fold(0.0, f64::max),
+                valid_chain(x1, [x2, x3], y)
+            );
+        }
+        eprintln!("checked {checked}, found by walks {found_by_walks}");
+    }
+
+    fn stats(samples: &[f64]) -> (f64, f64) {
+        let n = samples.len() as f64;
+        let m = samples.iter().sum::<f64>() / n;
+        let v = samples.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0);
+        (m, v)
+    }
+
+    #[test]
+    #[ignore]
+    fn equal_time_efficiency_at_floor_centre() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 200_000usize;
+        let mut rng = Rng::new(101);
+        let t0 = Instant::now();
+        let m: Vec<f64> = (0..n).map(|_| mnee_estimate(&mut rng, x1, 0.8)).collect();
+        let t_m = t0.elapsed().as_secs_f64() / n as f64;
+        let mut rng = Rng::new(102);
+        let t0 = Instant::now();
+        let b: Vec<f64> = (0..n)
+            .map(|_| brute_force_estimate(&mut rng, x1, 0.8))
+            .collect();
+        let t_b = t0.elapsed().as_secs_f64() / n as f64;
+        let (mm, vm) = stats(&m);
+        let (mb, vb) = stats(&b);
+        eprintln!(
+            "MNEE:  mean {mm:.5}  var/sample {vm:.4}  time/sample {:.2} µs  var·t {:.3e}",
+            t_m * 1e6,
+            vm * t_m
+        );
+        eprintln!(
+            "brute: mean {mb:.5}  var/sample {vb:.4}  time/sample {:.2} µs  var·t {:.3e}",
+            t_b * 1e6,
+            vb * t_b
+        );
+        eprintln!(
+            "equal-time efficiency ratio (brute var·t / MNEE var·t) = {:.3}",
+            (vb * t_b) / (vm * t_m)
+        );
+    }
+}

@@ -15,6 +15,7 @@ pub mod envmap;
 pub mod gpu_types;
 pub mod hash;
 pub mod intersect;
+pub mod manifold;
 pub mod math;
 pub mod metrics;
 pub mod ms;
