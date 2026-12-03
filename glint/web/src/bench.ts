@@ -10,9 +10,9 @@ const MODES: { label: string; mode: number }[] = [
   { label: 'Path guiding', mode: 64 },
   { label: 'Manifold NEE + guiding', mode: 96 },
 ];
-const SPP_PER_RUN = 16;
+const SPP_PER_RUN = 8;
 const RUNS = 5;
-const WARMUP_MS = 2000;
+const WARMUP_MS = 1000;
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>('view');
