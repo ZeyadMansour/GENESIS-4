@@ -43,6 +43,7 @@ pub const LIGHT_RADIANCE: f64 = 60.0;
 pub const MAX_REDISCOVERY_TRIALS: u32 = 10_000;
 
 const NEWTON_MAX_ITERS: usize = 40;
+const NEWTON_BACKTRACKS: usize = 12;
 const NEWTON_TOL: f64 = 1e-11;
 const FD_EPS: f64 = 1e-7;
 const SAME_SOLUTION_TOL: f64 = 1e-6;
@@ -144,6 +145,52 @@ pub fn constraint(x1: V3, x2: V3, x3: V3, y: V3) -> [f64; 4] {
     [c2[0], c2[1], c3[0], c3[1]]
 }
 
+/// Signature shared by the vertex-chain constraints, so walks can be run with either.
+pub type ConstraintFn = fn(V3, V3, V3, V3) -> [f64; 4];
+
+/// Angle-difference constraint of one vertex (Zeltner et al. 2020, §4.4, Eq. 12). The incoming
+/// direction `wi` from `a` is refracted (Snell) at the sphere normal, and the result is compared
+/// with the actual outgoing direction `wo` towards `b`, both in the vertex's local spherical
+/// coordinates (θ from the normal, φ in the tangent plane). Unlike the half-vector form, a
+/// back-facing solution does not satisfy this, because refraction of the wrong side gives a
+/// different direction.
+pub fn vertex_constraint_angle(x: V3, a: V3, eta_a: f64, b: V3, eta_b: f64) -> [f64; 2] {
+    let wi = norm(sub(x, a));
+    let wo = norm(sub(b, x));
+    let n = sphere_normal(x);
+    let n_against = if dot(wi, n) < 0.0 { n } else { mul(n, -1.0) };
+    // Total internal reflection has no refracted direction. Use the law of reflection instead:
+    // it is still a smooth function of x (so the Jacobian stays non-singular) and it has no root
+    // there, because a transmitted chain cannot be satisfied by a reflected direction.
+    let s = refract(wi, n_against, eta_a / eta_b)
+        .unwrap_or_else(|| sub(wi, mul(n_against, 2.0 * dot(wi, n_against))));
+    // Polar axis on the propagation side (into the sphere at entry, out of it at exit), so that
+    // transmitted directions sit near θ = 0 rather than the singular θ = π.
+    let z = mul(n_against, -1.0);
+    let (t1, t2) = tangent_basis(x);
+    let angles = |w: V3| {
+        let theta = dot(w, z).clamp(-1.0, 1.0).acos();
+        let phi = dot(w, t2).atan2(dot(w, t1));
+        (theta, phi)
+    };
+    let (ts, ps) = angles(s);
+    let (to, po) = angles(wo);
+    let mut dphi = ps - po;
+    if dphi > std::f64::consts::PI {
+        dphi -= 2.0 * std::f64::consts::PI;
+    } else if dphi < -std::f64::consts::PI {
+        dphi += 2.0 * std::f64::consts::PI;
+    }
+    [ts - to, dphi]
+}
+
+/// Full angle-difference constraint C(x2, x3; x1, y) ∈ R⁴ (Zeltner et al. 2020, §4.4).
+pub fn constraint_angle(x1: V3, x2: V3, x3: V3, y: V3) -> [f64; 4] {
+    let c2 = vertex_constraint_angle(x2, x1, 1.0, x3, IOR_WATER);
+    let c3 = vertex_constraint_angle(x3, x2, IOR_WATER, y, 1.0);
+    [c2[0], c2[1], c3[0], c3[1]]
+}
+
 #[allow(clippy::needless_range_loop)] // Gaussian elimination indexes several rows at once.
 fn solve4(mut m: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     for col in 0..4 {
@@ -174,7 +221,7 @@ fn solve4(mut m: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
 
 /// Jacobian of C with respect to the tangent-plane coordinates of x2 and x3 (4×4).
 #[allow(clippy::needless_range_loop)] // Each column index k drives a perturbation.
-fn jacobian_vertices(x1: V3, x: [V3; 2], y: V3) -> Option<[[f64; 4]; 4]> {
+fn jacobian_vertices(f: ConstraintFn, x1: V3, x: [V3; 2], y: V3) -> Option<[[f64; 4]; 4]> {
     let (t2a, t2b) = tangent_basis(x[0]);
     let (t3a, t3b) = tangent_basis(x[1]);
     let basis = [[t2a, t2b], [t3a, t3b]];
@@ -185,8 +232,8 @@ fn jacobian_vertices(x1: V3, x: [V3; 2], y: V3) -> Option<[[f64; 4]; 4]> {
         let mut minus = x;
         plus[i] = project_to_sphere(add(x[i], mul(basis[i][j], FD_EPS)));
         minus[i] = project_to_sphere(add(x[i], mul(basis[i][j], -FD_EPS)));
-        let cp = constraint(x1, plus[0], plus[1], y);
-        let cm = constraint(x1, minus[0], minus[1], y);
+        let cp = f(x1, plus[0], plus[1], y);
+        let cm = f(x1, minus[0], minus[1], y);
         for r in 0..4 {
             jac[r][k] = (cp[r] - cm[r]) / (2.0 * FD_EPS);
         }
@@ -197,24 +244,60 @@ fn jacobian_vertices(x1: V3, x: [V3; 2], y: V3) -> Option<[[f64; 4]; 4]> {
 /// Newton iteration on the sphere surfaces from `seed`. Returns the converged (x2, x3) if the
 /// result is a physically valid refractive chain, otherwise None.
 pub fn walk(x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
+    walk_with(constraint, x1, y, seed)
+}
+
+/// Newton walk with the angle-difference constraint (Zeltner et al. 2020, §4.4).
+pub fn walk_angle(x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
+    walk_with(constraint_angle, x1, y, seed)
+}
+
+/// Newton iteration on the sphere surfaces for the constraint `f`, from `seed`.
+pub fn walk_with(f: ConstraintFn, x1: V3, y: V3, seed: [V3; 2]) -> Option<[V3; 2]> {
+    let residual = |c: [f64; 4]| c.iter().map(|v| v * v).sum::<f64>().sqrt();
     let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
     for _ in 0..NEWTON_MAX_ITERS {
-        let c = constraint(x1, x[0], x[1], y);
-        let res = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let c = f(x1, x[0], x[1], y);
+        let res = residual(c);
         if !res.is_finite() {
             return None;
         }
         if res < NEWTON_TOL {
             return valid_chain(x1, x, y).then_some(x);
         }
-        let jac = jacobian_vertices(x1, x, y)?;
+        let jac = jacobian_vertices(f, x1, x, y)?;
         let delta = solve4(jac, [-c[0], -c[1], -c[2], -c[3]])?;
-        let (t2a, t2b) = tangent_basis(x[0]);
-        let (t3a, t3b) = tangent_basis(x[1]);
-        x[0] = project_to_sphere(add(x[0], add(mul(t2a, delta[0]), mul(t2b, delta[1]))));
-        x[1] = project_to_sphere(add(x[1], add(mul(t3a, delta[2]), mul(t3b, delta[3]))));
+        // Backtracking line search: halve the Newton step until the residual decreases.
+        let mut accepted = None;
+        let mut alpha = 1.0;
+        for _ in 0..NEWTON_BACKTRACKS {
+            let trial = step_along(x, delta, alpha);
+            let r_new = residual(f(x1, trial[0], trial[1], y));
+            if r_new.is_finite() && r_new < res {
+                accepted = Some(trial);
+                break;
+            }
+            alpha *= 0.5;
+        }
+        x = accepted?;
     }
     None
+}
+
+/// Move the two sphere vertices by `alpha` times the tangent-plane Newton update `delta`.
+fn step_along(x: [V3; 2], delta: [f64; 4], alpha: f64) -> [V3; 2] {
+    let (t2a, t2b) = tangent_basis(x[0]);
+    let (t3a, t3b) = tangent_basis(x[1]);
+    [
+        project_to_sphere(add(
+            x[0],
+            mul(add(mul(t2a, delta[0]), mul(t2b, delta[1])), alpha),
+        )),
+        project_to_sphere(add(
+            x[1],
+            mul(add(mul(t3a, delta[2]), mul(t3b, delta[3])), alpha),
+        )),
+    ]
 }
 
 /// Physical validity: the chain enters the sphere at x2 and leaves at x3, and both
@@ -251,7 +334,7 @@ fn same_solution(a: [V3; 2], b: [V3; 2]) -> bool {
 /// Generalized geometry factor G(x1 ↔ x2 ↔ x3 ↔ y) for the converged chain (Jakob & Marschner 2012,
 /// Eq. 9): |det P2 A⁻¹ B| · G(x1 ↔ x2). Returns None if the Jacobian is singular.
 pub fn generalized_geometry(x1: V3, x: [V3; 2], y: V3) -> Option<f64> {
-    let jac = jacobian_vertices(x1, x, y)?;
+    let jac = jacobian_vertices(constraint, x1, x, y)?;
     // B = ∂C/∂y over the light's tangent plane, columns for y moved along e1 = x and e2 = z.
     let e = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
     let mut bmat = [[0.0; 2]; 4];
@@ -321,6 +404,21 @@ pub fn sample_seed(rng: &mut Rng, x1: V3, y: V3) -> [V3; 2] {
     [x2, x3]
 }
 
+/// Refraction-consistent seed: x2 is the visible front hit from `x1` (as in `sample_seed`), and x3
+/// is where the Snell-refracted ray through x2 leaves the sphere. The seed therefore already
+/// satisfies the entry refraction, and the walk only has to correct the exit towards `y`.
+pub fn sample_seed_refracted(rng: &mut Rng, x1: V3, y: V3) -> [V3; 2] {
+    let up = hemisphere_dir(rng, 1.0);
+    let x2 = ray_sphere(x1, up, false).unwrap_or_else(|| uniform_sphere_point(rng));
+    let n2 = mul(sphere_normal(x2), -1.0);
+    let d1 = norm(sub(x2, x1));
+    let x3 = refract(d1, n2, 1.0 / IOR_WATER)
+        .and_then(|d2| ray_sphere(x2, d2, true))
+        .unwrap_or_else(|| sample_seed(rng, x1, y)[1]);
+    let _ = y;
+    [x2, x3]
+}
+
 /// Uniform direction on the hemisphere around `sign · y` (cos weighting not applied).
 fn hemisphere_dir(rng: &mut Rng, sign: f64) -> V3 {
     let cos_t = rng.next_f64();
@@ -368,6 +466,12 @@ pub fn mnee_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
 /// weight. Each solution is counted at most once, so the result is energy-losing: a solution with
 /// probability p is missed with probability (1 − p)^M. It is consistent as `budget → ∞`.
 pub fn mnee_biased_estimate(rng: &mut Rng, x1: V3, albedo: f64, budget: u32) -> f64 {
+    mnee_biased_with(constraint, rng, x1, albedo, budget)
+}
+
+/// Biased SMS with the walks driven by constraint `f`. The geometric factor is still evaluated with
+/// the half-vector Jacobian: both constraints share the same solution map, so G is unchanged.
+pub fn mnee_biased_with(f: ConstraintFn, rng: &mut Rng, x1: V3, albedo: f64, budget: u32) -> f64 {
     let u = rng.next_f64() * 2.0 - 1.0;
     let v = rng.next_f64() * 2.0 - 1.0;
     let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
@@ -375,7 +479,8 @@ pub fn mnee_biased_estimate(rng: &mut Rng, x1: V3, albedo: f64, budget: u32) -> 
     let mut unique: Vec<[V3; 2]> = Vec::new();
     for _ in 0..budget {
         let seed = sample_seed(rng, x1, y);
-        if let Some(r) = walk(x1, y, seed).filter(|&r| !unique.iter().any(|&s| same_solution(r, s)))
+        if let Some(r) =
+            walk_with(f, x1, y, seed).filter(|&r| !unique.iter().any(|&s| same_solution(r, s)))
         {
             unique.push(r);
         }
@@ -758,7 +863,7 @@ mod checks {
     fn biased_equal_time_sweep_at_floor_centre() {
         let x1: V3 = [0.2, 0.0, 0.0];
         let albedo = 0.8;
-        let n = 200_000usize;
+        let n = 100_000usize;
 
         let mut rng = Rng::new(7);
         let reference: f64 = (0..5_000_000)
@@ -779,21 +884,206 @@ mod checks {
             vb * t_b
         );
 
-        for budget in [4u32, 16, 64, 256] {
-            let mut rng = Rng::new(200 + u64::from(budget));
-            let t0 = Instant::now();
-            let m: Vec<f64> = (0..n)
-                .map(|_| mnee_biased_estimate(&mut rng, x1, albedo, budget))
-                .collect();
-            let t_m = t0.elapsed().as_secs_f64() / n as f64;
-            let (mm, vm) = stats(&m);
-            let bias = mm - reference;
+        for (name, f) in [
+            ("half-vector", constraint as ConstraintFn),
+            ("angle-difference", constraint_angle as ConstraintFn),
+        ] {
+            for budget in [16u32, 64, 256] {
+                let mut rng = Rng::new(200 + u64::from(budget));
+                let t0 = Instant::now();
+                let m: Vec<f64> = (0..n)
+                    .map(|_| mnee_biased_with(f, &mut rng, x1, albedo, budget))
+                    .collect();
+                let t_m = t0.elapsed().as_secs_f64() / n as f64;
+                let (mm, vm) = stats(&m);
+                eprintln!(
+                    "{name} biased M={budget:>3}: mean {mm:.5} (bias {:+.5}) var {vm:.4} t {:.2} µs var·t {:.3e} | brute/this {:.3}",
+                    mm - reference,
+                    t_m * 1e6,
+                    vm * t_m,
+                    (vb * t_b) / (vm * t_m)
+                );
+            }
+        }
+    }
+    /// Diagnostic: breakdown of Newton outcomes for visibility seeds at the floor point.
+    /// Outcomes: 0 converged-valid, 1 max iterations, 2 singular Jacobian, 3 non-finite residual,
+    /// 4 converged but physically invalid chain.
+    #[test]
+    #[ignore]
+    fn walk_failure_breakdown_visibility_seeds() {
+        for (name, f) in [
+            ("half-vector", constraint as ConstraintFn),
+            ("angle-difference", constraint_angle as ConstraintFn),
+        ] {
+            let x1: V3 = [0.2, 0.0, 0.0];
+            let n = 200_000usize;
+            let mut rng = Rng::new(9);
+            let mut counts = [0usize; 9];
+            let _ = name;
+            for _ in 0..n {
+                let u = rng.next_f64() * 2.0 - 1.0;
+                let v = rng.next_f64() * 2.0 - 1.0;
+                let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+                let seed = sample_seed(&mut rng, x1, y);
+                let mut x = [project_to_sphere(seed[0]), project_to_sphere(seed[1])];
+                let mut outcome = 1usize;
+                for _ in 0..NEWTON_MAX_ITERS {
+                    let c = f(x1, x[0], x[1], y);
+                    let res = c.iter().map(|v| v * v).sum::<f64>().sqrt();
+                    if !res.is_finite() {
+                        outcome = 3;
+                        break;
+                    }
+                    if res < NEWTON_TOL {
+                        outcome = if valid_chain(x1, x, y) {
+                            0
+                        } else {
+                            // Which physical check fails: 5 entry side, 6 Snell at x2,
+                            // 7 exit side, 8 Snell at x3 toward y.
+                            let (x2, x3) = (x[0], x[1]);
+                            let d1 = norm(sub(x2, x1));
+                            let n2 = sphere_normal(x2);
+                            let d2 = norm(sub(x3, x2));
+                            let n3 = sphere_normal(x3);
+                            let d3 = norm(sub(y, x3));
+                            if dot(d1, n2) >= 0.0 {
+                                5
+                            } else if refract(d1, n2, 1.0 / IOR_WATER)
+                                .is_none_or(|r| dot(r, d2) < 1.0 - 1e-7)
+                            {
+                                6
+                            } else if dot(d2, n3) <= 0.0 {
+                                7
+                            } else if refract(d2, mul(n3, -1.0), IOR_WATER)
+                                .is_none_or(|r| dot(r, d3) < 1.0 - 1e-7)
+                            {
+                                8
+                            } else {
+                                4
+                            }
+                        };
+                        break;
+                    }
+                    let Some(jac) = jacobian_vertices(f, x1, x, y) else {
+                        outcome = 2;
+                        break;
+                    };
+                    let Some(delta) = solve4(jac, [-c[0], -c[1], -c[2], -c[3]]) else {
+                        outcome = 2;
+                        break;
+                    };
+                    let (t2a, t2b) = tangent_basis(x[0]);
+                    let (t3a, t3b) = tangent_basis(x[1]);
+                    x[0] =
+                        project_to_sphere(add(x[0], add(mul(t2a, delta[0]), mul(t2b, delta[1]))));
+                    x[1] =
+                        project_to_sphere(add(x[1], add(mul(t3a, delta[2]), mul(t3b, delta[3]))));
+                }
+                counts[outcome] += 1;
+            }
+            let pct = |k: usize| 100.0 * counts[k] as f64 / n as f64;
             eprintln!(
-                "biased M={budget:>3}: mean {mm:.5} (bias {bias:+.5}) var {vm:.4} t {:.2} µs var·t {:.3e} | ratio brute/this {:.3}",
-                t_m * 1e6,
-                vm * t_m,
-                (vb * t_b) / (vm * t_m)
+                "{name}: walk outcomes over {n} visibility-seeded walks: valid {:.2}% | max-iters {:.2}% | singular {:.2}% | non-finite {:.2}% | invalid-other {:.2}% | invalid entry {:.2}% | invalid Snell x2 {:.2}% | invalid exit {:.2}% | invalid Snell x3 {:.2}%",
+                pct(0),
+                pct(1),
+                pct(2),
+                pct(3),
+                pct(4),
+                pct(5),
+                pct(6),
+                pct(7),
+                pct(8)
             );
         }
+    }
+
+    /// Paired comparison of walk success on identical seeds and light points: the half-vector
+    /// constraint against the angle-difference constraint (Zeltner et al. 2020, §4.4).
+    #[test]
+    #[ignore]
+    fn walk_success_halfvector_vs_angle() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 200_000usize;
+        let mut rng = Rng::new(9);
+        let (mut hv_ok, mut ang_ok, mut both) = (0usize, 0usize, 0usize);
+        for _ in 0..n {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let seed = sample_seed(&mut rng, x1, y);
+            let a = walk(x1, y, seed);
+            let b = walk_angle(x1, y, seed);
+            hv_ok += usize::from(a.is_some());
+            ang_ok += usize::from(b.is_some());
+            if a.zip(b).is_some_and(|(p, q)| same_solution(p, q)) {
+                both += 1;
+            }
+        }
+        let pct = |k: usize| 100.0 * k as f64 / n as f64;
+        eprintln!(
+            "walk success over {n} paired seeds: half-vector {:.2}% | angle-difference {:.2}% | both found same solution {:.2}%",
+            pct(hv_ok),
+            pct(ang_ok),
+            pct(both)
+        );
+    }
+
+    /// Walk success with the refraction-consistent seed, for both constraints.
+    #[test]
+    #[ignore]
+    fn walk_success_refracted_seed() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let n = 200_000usize;
+        let mut rng = Rng::new(11);
+        let (mut hv_ok, mut ang_ok) = (0usize, 0usize);
+        for _ in 0..n {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let seed = sample_seed_refracted(&mut rng, x1, y);
+            hv_ok += usize::from(walk(x1, y, seed).is_some());
+            ang_ok += usize::from(walk_angle(x1, y, seed).is_some());
+        }
+        let pct = |k: usize| 100.0 * k as f64 / n as f64;
+        eprintln!(
+            "refracted seed over {n} walks: half-vector {:.2}% | angle-difference {:.2}%",
+            pct(hv_ok),
+            pct(ang_ok)
+        );
+    }
+
+    /// Splits walk failure into "no chain exists for this light point" and "chain exists but the
+    /// walks miss it": for each light point, 200 walks; a point is solvable if any walk finds a
+    /// chain, and success is then measured over its walks only.
+    #[test]
+    #[ignore]
+    fn walk_success_conditional_on_solvable_lights() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let lights = 2_000usize;
+        let per = 200usize;
+        let mut rng = Rng::new(13);
+        let (mut solvable, mut solvable_hits, mut total_hits) = (0usize, 0usize, 0usize);
+        for _ in 0..lights {
+            let u = rng.next_f64() * 2.0 - 1.0;
+            let v = rng.next_f64() * 2.0 - 1.0;
+            let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+            let mut hits = 0usize;
+            for _ in 0..per {
+                let seed = sample_seed(&mut rng, x1, y);
+                hits += usize::from(walk(x1, y, seed).is_some());
+            }
+            total_hits += hits;
+            if hits > 0 {
+                solvable += 1;
+                solvable_hits += hits;
+            }
+        }
+        eprintln!(
+            "light points with any chain: {solvable}/{lights} ({:.2}%) | success on those points: {:.2}% | overall: {:.2}%",
+            100.0 * solvable as f64 / lights as f64,
+            100.0 * solvable_hits as f64 / (solvable.max(1) * per) as f64,
+            100.0 * total_hits as f64 / (lights * per) as f64
+        );
     }
 }
