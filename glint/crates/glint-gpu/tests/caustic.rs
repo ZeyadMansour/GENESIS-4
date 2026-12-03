@@ -310,12 +310,14 @@ fn caustic_unbiased() {
     let Some(ctx) = ctx() else { return };
     let spp = env_u32("GLINT_UNBIASED_SPP", 1024);
     let chunks = env_u32("GLINT_UNBIASED_CHUNKS", 16);
+    // Seed offset: use a fresh range for an independent run (default: the original 50 000).
+    let seed0 = env_u32("GLINT_UNBIASED_SEED", 50_000);
     let idx = roi_indices();
     let roi_mean =
         |img: &[f32]| idx.iter().map(|&i| lum(img, i) as f64).sum::<f64>() / idx.len() as f64;
     let run = |opts: &PathTracerOptions| {
         let means: Vec<f64> = (0..chunks)
-            .map(|c| roi_mean(&render(&ctx, 50_000 + c, spp, opts).0))
+            .map(|c| roi_mean(&render(&ctx, seed0 + c, spp, opts).0))
             .collect();
         let m = means.iter().sum::<f64>() / chunks as f64;
         let v = means.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (chunks - 1) as f64;
