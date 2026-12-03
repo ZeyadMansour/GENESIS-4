@@ -2,7 +2,7 @@
 
 Status: implemented, behind a toggle, and unbiased. On the `glass-water-caustic` scene it does
 **not** reduce variance: 0.93× at equal samples and 0.43× at equal time (higher variance than the
-baseline). Combined with manifold NEE it lowers MNEE's equal-time gain from about 3.4× to 2.24×.
+baseline). Combined with manifold NEE it lowers MNEE's equal-time gain from 3.1–3.8× to 2.4–3.2×.
 Toggle: `PathTracerOptions::guiding` (megakernel; off by default; not in spectral mode).
 Shader: `common/guide.wgsl` and the guiding branches of `kernels/pathtrace.wgsl`. Measurements:
 `glint-gpu/tests/caustic.rs`.
@@ -39,7 +39,7 @@ WGSL (no recursion, no dynamic allocation), so both levels are fixed here:
 | Check | Result |
 |---|---|
 | Unbiasedness, ROI mean, 16 × 512 spp chunks | baseline 0.54666 ± 0.00086; guiding 0.54587 ± 0.00187 (difference −0.4σ) |
-| Unbiasedness, guiding + MNEE | 0.54802 ± 0.00089 (difference +1.1σ) |
+| Unbiasedness, guiding + MNEE (MNEE cut-off 2) | 0.54811 ± 0.00072 (difference +1.3σ) |
 
 ## Equal-sample and equal-time comparison
 
@@ -48,11 +48,14 @@ software adapter.
 
 | Config | spp | Variance | Time (s) | var · t | Variance reduction |
 |---|---|---|---|---|---|
-| Baseline | 32 | 0.680 | 0.090 | 0.0612 | 1.00× |
-| Guiding, equal spp | 32 | 0.734 | 0.156 | 0.1146 | 0.93× |
-| Guiding, equal time | 18 | 1.596 | 0.092 | 0.1467 | 0.43× |
-| MNEE, equal time (for reference) | 15 | 0.199 | 0.096 | 0.0191 | 3.42× |
-| MNEE + guiding, equal time | 11 | 0.303 | 0.094 | 0.0286 | 2.24× |
+| Baseline | 32 | 0.680 | 0.094 | 0.0640 | 1.00× |
+| Guiding, equal spp | 32 | 0.734 | 0.163 | 0.1199 | 0.93× |
+| Guiding, equal time | 18 | 1.596 | 0.093 | 0.1487 | 0.43× |
+| MNEE, equal time (for reference) | 14 | 0.209 | 0.089 | 0.0187 | 3.25× |
+| MNEE + guiding, equal time | 12 | 0.278 | 0.101 | 0.0282 | 2.44× |
+
+Seeds 0–23, MNEE cut-off 2. On seed sets 1000 and 2000 guiding gives 1.03× and 0.99× at equal spp
+and 0.56× at equal time; MNEE + guiding gives 3.22× and 2.48× at equal time.
 
 On an iPhone GPU (full frame, see `manifold-nee.md`) guiding costs 1.96× per sample, which gives
 about 0.47× at equal time (derived from the equal-spp variance above).

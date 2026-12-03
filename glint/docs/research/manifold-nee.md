@@ -2,8 +2,9 @@
 
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
-the water sphere it cuts per-pixel variance **2.7–3.4× at equal time** on the software adapter
-(an estimated 4.6× on an iPhone GPU, derived; see below) and 6.5× at equal samples.
+the water sphere it cuts per-pixel variance **3.1–3.8× at equal time** on the software adapter
+(an estimated 4.7–5.2× on an iPhone GPU, derived; see below) and 6.7–7.4× at equal samples, with
+the ownership cut-off MNEE_JAC_MAX = 2 (raised from 1 after the cut-off sweep below).
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
 
@@ -62,7 +63,7 @@ finds against MNEE.
 For the sum to be unbiased, the two strategies have to agree, chain by chain, on which ones MNEE
 owns. The first design re-ran the solver at (x1, y_hit) and matched roots. That turned out to be
 the last source of bias (below). The final design decides ownership from the chain itself: MNEE
-owns a chain exactly when J · A_light < MNEE_JAC_MAX (= 1). Both strategies evaluate that test
+owns a chain exactly when J · A_light < MNEE_JAC_MAX (= 2, from the cut-off sweep below). Both strategies evaluate that test
 with the same function on the same chain. The BSDF side no longer re-solves, which is also
 cheaper. Near a fold J diverges, so the excluded chains are the ones where MNEE's MIS weight was
 already close to zero. Leaving them to BSDF sampling is not free; the cut-off sweep below
@@ -80,19 +81,21 @@ same seeds are used at every cut-off, so the rows compare like with like. Softwa
 |---|---|---|---|---|---|
 | 0.25 | 0.158 / 0.171 | 4.53 / 3.96× | 2.08 / 2.01× | 1.78 / 1.80× | +0.00161 ± 0.00113 (+1.4σ) |
 | 0.5 | 0.123 / 0.128 | 5.85 / 5.28× | 2.84 / 2.48× | 2.81 / 2.35× | +0.00080 ± 0.00109 (+0.7σ) |
-| **1.0 (shipped)** | **0.105 / 0.108** | **6.82 / 6.27×** | **3.31 / 2.77×** | **3.39 / 2.67×** | **+0.00046 ± 0.00107 (+0.4σ)** |
-| 2.0 | 0.097 / 0.102 | 7.40 / 6.65× | 3.72 / 3.06× | 4.01 / 2.86× | +0.00054 ± 0.00109 (+0.5σ) |
+| 1.0 (first shipped) | 0.105 / 0.108 | 6.82 / 6.27× | 3.31 / 2.77× | 3.39 / 2.67× | +0.00046 ± 0.00107 (+0.4σ) |
+| **2.0 (shipped)** | **0.097 / 0.102** | **7.40 / 6.65×** | **3.72 / 3.06×** | **4.01 / 2.86×** | **+0.00054 ± 0.00109 (+0.5σ)** |
 | 4.0 | 0.099 / 0.102 | 7.28 / 6.66× | 3.62 / 3.46× | 3.71 / 3.36× | +0.00049 ± 0.00110 (+0.4σ) |
 
 Pairs are seed set 1000 / seed set 2000. Findings:
 
 - Every cut-off is unbiased at this precision (all within 1.4σ).
 - Variance falls as the cut-off rises up to about 2 and is flat from 2 to 4: the chains between
-  J · A = 1 and 2 are still worth sampling with MNEE, the ones beyond carry little. **The shipped
-  value 1.0 is not the best one**: 2.0 gives about 8% lower variance per sample (0.099 against
-  0.107, mean of the two seed sets) at the same cost.
-- The fresh seed set 2000 gives 2.67× at equal time at the shipped cut-off, below the 3.1–3.4×
-  first reported. The equal-time range is therefore quoted as 2.7–3.4× in this note.
+  J · A = 1 and 2 are still worth sampling with MNEE, the ones beyond carry little. 2.0 gives
+  about 8% lower variance per sample than the first shipped 1.0 (0.099 against 0.107, mean of the
+  two seed sets) at the same cost, so **the cut-off is now 2.0**; the tables in this note were
+  re-measured with it.
+- At the old cut-off of 1.0 the fresh seed set 2000 gave 2.67× at equal time, below the 3.1–3.4×
+  first reported for it: one seed set is not enough for the equal-time figure, so it is quoted as
+  a range over three seed sets below.
 
 ### Validation
 
@@ -103,30 +106,43 @@ Pairs are seed set 1000 / seed set 2000. Findings:
 | 68 floor points (the 4 above plus an 8 × 8 grid over x, z ∈ [−0.45, 0.45]) × 240 light points (the 14 above plus 226 random): 16 320 chains-per-pair counts, `tests/scripts/mnee_rootcheck` | GPU, f32 replica, f64 replica and a dense f64 ground truth (40 001 angles per pair, bisected, independent of the solver) agree on 16 208 pairs (7 811 with 0 roots, 2 217 with 1, 6 292 with 2), including the count of chains inside MNEE's domain. The other 112 are explained below; no missed and no doubled chain. Same result with the cut-off at 2.0 |
 | Mean roots per light sample, same point | GPU 1.853, f64 replica 1.837 (1.276 before silhouette recovery) |
 | Jacobian vs f64 central finite differences, 4 roots | agree to 5 significant digits (e.g. 1.31966 / 1.31966, 0.61238 / 0.61238) |
-| Unbiasedness, ROI mean, 16 × 512 spp chunks | baseline 0.54666 ± 0.00086; MNEE 0.54701 ± 0.00090 (difference +0.3σ) |
-| Unbiasedness, MNEE + path guiding | 0.54802 ± 0.00089 (difference +1.1σ) |
+| Unbiasedness, ROI mean, 16 × 512 spp chunks (seeds from 50 000), cut-off 2 | baseline 0.54666 ± 0.00086; MNEE 0.54796 ± 0.00069 (difference +1.2σ). At cut-off 1: 0.54701 ± 0.00090 (+0.3σ) |
+| Same, fresh seeds: 32 × 512 spp against a fresh 32 × 512 baseline, cut-off 2 | +0.00054 ± 0.00109 (+0.5σ) (cut-off sweep above) |
+| Unbiasedness, MNEE + path guiding, cut-off 2 | 0.54811 ± 0.00072 (difference +1.3σ). At cut-off 1: 0.54802 ± 0.00089 (+1.1σ) |
 
 ### Equal-sample and equal-time comparison
 
 `caustic_techniques` measures per-pixel luminance variance across 24 independent seeds, averaged
 over the floor region under the water sphere (pixels x 48–80, y 74–88 of 128²). Times are render
 plus readback per run on the software adapter (lavapipe), so the absolute times are indicative
-only. Equal time means floor(32 · t_baseline / t_technique) spp.
+only. Equal time means floor(32 · t_baseline / t_technique) spp. Cut-off 2; the original seeds
+(0–23):
 
 | Config | spp | Variance | Time (s) | var · t | Variance reduction |
 |---|---|---|---|---|---|
-| Baseline (NEE + BSDF, MIS) | 32 | 0.680 | 0.090 | 0.0612 | 1.00× |
-| MNEE, equal spp | 32 | 0.105 | 0.188 | 0.0197 | 6.47× |
-| **MNEE, equal time** | **15** | **0.199** | **0.096** | **0.0191** | **3.42×** |
-| MNEE + guiding, equal spp | 32 | 0.123 | 0.252 | 0.0310 | 5.52× |
-| MNEE + guiding, equal time | 11 | 0.303 | 0.094 | 0.0286 | 2.24× |
+| Baseline (NEE + BSDF, MIS) | 32 | 0.680 | 0.094 | 0.0640 | 1.00× |
+| MNEE, equal spp | 32 | 0.102 | 0.201 | 0.0204 | 6.69× |
+| **MNEE, equal time** | **14** | **0.209** | **0.089** | **0.0187** | **3.25×** |
+| MNEE + guiding, equal spp | 32 | 0.113 | 0.244 | 0.0276 | 6.02× |
+| MNEE + guiding, equal time | 12 | 0.278 | 0.101 | 0.0282 | 2.44× |
 
-MNEE costs about 2.1× the baseline per sample (the solver plus three visibility rays per chain).
-It removes about 85% of the variance per sample, so it wins by about 3.4× at equal time. Repeat runs of the same configuration give 3.1–3.4×: the time-matched spp is an integer (14 or 15), and the software-adapter timings vary by a few percent between runs. Quote the range, not the single figure. This is
-the measurable equal-time variance reduction the M6 acceptance criterion asks for. The cut-off
-sweep above repeated this on fresh seeds and got 2.67–3.39× at equal time, so the range quoted
-for the shipped cut-off is 2.7–3.4×. Path guiding
-on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's gain.
+The same run on two more seed sets (`GLINT_CAUSTIC_SEED0` = 1000, 2000):
+
+| Config | Seeds 0–23 | Seeds 1000–1023 | Seeds 2000–2023 | Range |
+|---|---|---|---|---|
+| MNEE, equal spp | 6.69× | 7.40× | 6.65× | 6.7–7.4× |
+| **MNEE, equal time** | **3.25×** (14 spp) | **3.82×** (15 spp) | **3.09×** (15 spp) | **3.1–3.8×** |
+| MNEE + guiding, equal spp | 6.02× | 7.24× | 6.88× | 6.0–7.2× |
+| MNEE + guiding, equal time | 2.44× | 3.22× | 2.48× | 2.4–3.2× |
+
+MNEE costs 2.0–2.1× the baseline per sample (the solver plus three visibility rays per chain;
+unchanged by the cut-off). It removes 85–86% of the variance per sample, so it wins by 3.1–3.8×
+at equal time. The equal-time figure moves between seed sets because the time-matched spp is an
+integer (14 or 15) and the software-adapter timings vary by a few percent, so quote the range.
+This is the measurable equal-time variance reduction the M6 acceptance criterion asks for. With
+the old cut-off of 1 the same measurements gave 6.3–6.8× at equal spp and 2.7–3.4× at equal time.
+Path guiding on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's
+gain.
 
 ### Hardware timing (iPhone GPU)
 
@@ -141,12 +157,14 @@ frame, each mode's runs lengthened until one lasts at least 300 ms, median of 5.
 | MNEE + guiding | 0.678 | 2.38× | 512 | 347 / 346 / 348 / 347 / 345 |
 
 Runs within a mode agree to about 3%, and Safari's 1 ms timer rounding is under 0.4% of a run.
-MNEE costs 1.41× per sample here, against about 2.1× on the software adapter.
+MNEE costs 1.41× per sample here, against about 2.1× on the software adapter. These phone runs
+used the first cut-off of 1; the software-adapter cost ratio did not change with the switch to 2,
+so the phone ratios are taken to carry over (not re-measured on the phone).
 
 **Derived, not measured on the phone:** the per-sample variance reduction is a property of the
 estimator, so combining the software-adapter equal-sample figures with these costs gives, at equal
-time on this iPhone: MNEE 6.47 / 1.41 ≈ **4.6×**, MNEE + guiding 5.52 / 2.38 ≈ 2.3×, and path
-guiding 0.93 / 1.96 ≈ 0.47×. Limits: one device and one session; the cost is for the full frame,
+time on this iPhone (cut-off 2, three seed sets): MNEE 6.65–7.40 / 1.41 ≈ **4.7–5.2×**, MNEE +
+guiding 6.02–7.24 / 2.38 ≈ 2.5–3.0×, and path guiding 0.93–1.03 / 1.96 ≈ 0.47–0.53×. Limits: one device and one session; the cost is for the full frame,
 while the variance is for the floor region under the sphere.
 
 An earlier version of the page timed runs of 8 samples, which on the phone took 2–6 ms. Safari
