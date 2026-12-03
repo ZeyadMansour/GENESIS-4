@@ -90,11 +90,54 @@ mostly zero. The var·t ratios near 1 (M=64) are not an efficiency win, because 
 unbiased estimators depend on walks converging to the caustic chain. Until that success rate improves,
 any SMS variant under-samples this scene.
 
+## Walk diagnosis and the angle-difference constraint
+
+Per-walk breakdown on visibility seeds (200k walks, floor point). The half-vector constraint converged
+to a root for 98% of walks, but 96% of those roots were back-facing (the chain "enters" from inside the
+sphere). Only 2% were valid chains. Of the light points, 87% had at least one valid chain, so most walk
+failures are misses within solvable points, not missing solutions.
+
+Two changes, following Zeltner et al. 2020 §4.4:
+
+- **Angle-difference constraint (Eq. 12).** The incoming direction is refracted by Snell's law and
+  compared with the actual outgoing direction in the vertex's spherical coordinates, with the polar axis
+  on the propagation side. Back-facing roots disappear (0%). Total internal reflection uses the law of
+  reflection as a smooth fallback, which avoids a singular Jacobian.
+- **Newton backtracking line search.** Full Newton steps overshoot from random seeds. Halving the step
+  until the residual decreases raises walk success for both constraints.
+
+Paired walk success (same seeds, 200k): half-vector 8.7%, angle-difference 10.6%. A refraction-consistent
+seed (x3 at the exit of the refracted ray through x2) did not help in either case.
+
+## Biased SMS sweep, angle-difference constraint (Zeltner et al. 2020, Alg. 3)
+
+Same setup as above (floor point (0.2, 0, 0), albedo 0.8, release build), 100k light samples per
+row, against the 5M-sample brute-force reference (mean 0.89026). The table includes both constraints.
+
+| Constraint | Budget M | Mean | Bias | Var/sample | Time/sample | var · t | Brute var·t ÷ this |
+|---|---|---|---|---|---|---|---|
+| Half-vector | 16 | 0.0492 | −0.841 | 0.034 | 94 µs | 3.2e-6 | 2.36 (invalid, mean is off) |
+| Half-vector | 64 | 0.1584 | −0.732 | 0.108 | 399 µs | 4.3e-5 | 0.17 (invalid, mean is off) |
+| Half-vector | 256 | 0.4697 | −0.421 | 0.195 | 1586 µs | 3.1e-4 | 0.024 (invalid, mean is off) |
+| Angle-difference | 16 | 0.6788 | −0.211 | 0.140 | 663 µs | 9.3e-5 | 0.081 (invalid, mean is off) |
+| Angle-difference | 64 | 0.8858 | −0.0045 | 0.0065 | 2572 µs | 1.7e-5 | 0.45 |
+| Angle-difference | 256 | 0.8899 | −0.0004 | 0.0042 | 10066 µs | 4.3e-5 | 0.18 |
+
+Brute force at 100k samples: var 77.7, 0.10 µs/sample, var·t 7.5e-6.
+
+**Result.** The angle-difference constraint fixes the bias. At M=64 and M=256 the estimator is unbiased
+within 0.5% and 0.04% of the reference, with per-sample variance about 10⁴× lower than brute force. The
+remaining gap is cost: each sample takes 25–1300× longer than brute force, so at equal time the biased
+estimator is still 2.2× (M=64) to 5.6× (M=256) less efficient. The best equal-time ratio is at M=64, which
+is 0.45. This is a near miss, not a win. The constraint change is what made the estimator usable;
+the walk cost per sample is now the limit.
+
 ## Next steps
 
-- Measure per-walk success probability with visibility seeds, and find what limits it.
-- Improve seeding (for example, aim the seed at the light sample more tightly, or add a second
-  walk pass) and re-run the Alg. 3 sweep to see whether bias falls to a usable level.
+- Cut the walk cost per light sample (Newton iterations per walk, and walks per sample). The
+  biased estimator needs only about M=64 walks to be accurate, so the goal is a cheaper walk, not more
+  samples.
+- Re-measure against the renderer's cosine-weighted BSDF sampling, not uniform hemisphere sampling.
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
