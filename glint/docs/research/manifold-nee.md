@@ -214,12 +214,39 @@ than the cosine baseline per sample, but only with the build cost amortised over
 per shading point. At renderer-typical per-point counts it loses. This is the strongest manifold result so
 far and the first to beat the baseline at all, but it is not a practical win yet.
 
+## Table build cost (amortisation test)
+
+Table-seeded biased SMS at M=16, 20k light samples per row, floor point. Build time is amortised over 64
+samples per shading point, as a renderer would with 64 samples per pixel:
+
+| Walks per grid point | Build | Solutions | Bias | Sample time | Amortised time | var · t (amortised) |
+|---|---|---|---|---|---|---|
+| 20 | 0.035 s | 78 | −0.149 | 72 µs | 617 µs | 6.7e-5 |
+| 40 | 0.068 s | 98 | −0.043 | 86 µs | 1155 µs | 3.9e-5 |
+| 100 | 0.179 s | 116 | −0.003 | 96 µs | 2893 µs | 1.2e-5 |
+| 300 | 0.619 s | 128 | −0.001 | 85 µs | 9755 µs | 4.1e-5 |
+
+Cosine-weighted brute force baseline: var·t 3.6e-6.
+
+**Result.** Cheaper tables miss solutions and become biased. The cheapest table that is accurate (100 walks per
+grid point) still loses 3.2× to the baseline at 64 samples per shading point. The table-seeded sampler is
+therefore not a win for a renderer at realistic sample counts. The only regime where it wins is about 1000
+samples per shading point, which is not the renderer's operating point. Sharing one table across nearby
+floor points was not tested. That is the only lever left, and it is a new, untested assumption.
+
+## Conclusion (M6)
+
+On the glass-and-water caustic scene, with the measurements above, no manifold sampler beats the renderer's
+cosine-weighted baseline at equal time at realistic samples per point. The best per-sample result (table-seeded,
+about 8× better) does not survive amortisation. M6 is recorded as a negative result on this scene. The
+CPU reference, walk diagnostics and equal-time comparisons are all committed and reproducible from the
+tests named above. The GPU port and renderer toggle were not started, since the CPU result does not justify
+them.
+
 ## Next steps
 
-- Measure the table build cost with fewer walks per grid point, and the bias when a table is shared across
-  nearby floor points. Both decide whether the amortised result holds at realistic samples per pixel.
-- If neither works, record M6 as a negative result: the table-seeded sampler only wins at unrealistically
-  high per-point sample counts.
+- None on this scene unless the decision changes. Options that would reopen M6: test a table shared across
+  nearby floor points, or a sampler outside this family.
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
