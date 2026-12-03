@@ -34,6 +34,8 @@ const MNEE_G_BRACKET: f32 = 1.0; // |g| below this <=> the ray points within 90Â
 const MNEE_INVALID: f32 = 10.0;
 const MNEE_ROOT_TOL: f32 = 3e-6;
 const MNEE_PHI_RES: f32 = 2e-6;
+// Bisection steps locating the silhouette edge of an invalid end sample (step / 2^n).
+const MNEE_EDGE_ITERS: u32 = 12u;
 
 struct MneeChain {
     ok: bool,
@@ -213,8 +215,36 @@ fn mnee_solve(x1: vec3<f32>, y: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, pl: M
     roots.n = 0u;
     var gs: array<f32, 25>;
     let step = 2.0 * pl.phi_max / f32(MNEE_SAMPLES);
+    var ps: array<f32, 25>;
     for (var k = 0u; k <= MNEE_SAMPLES; k++) {
-        gs[k] = mnee_g(x1, y, c, r, ior, pl, -pl.phi_max + step * f32(k));
+        ps[k] = -pl.phi_max + step * f32(k);
+        gs[k] = mnee_g(x1, y, c, r, ior, pl, ps[k]);
+    }
+    // The end samples graze the silhouette, where the f32 ray-sphere discriminant can cancel to
+    // zero although the chain exists: pull an invalid end sample in to the outermost valid angle,
+    // so the outer cells (which hold the fold roots nearest the silhouette) are still bracketed.
+    for (var e = 0u; e < 2u; e++) {
+        let ke = select(0u, MNEE_SAMPLES, e == 1u);
+        let kn = select(1u, MNEE_SAMPLES - 1u, e == 1u);
+        if (gs[ke] >= MNEE_INVALID && gs[kn] < MNEE_INVALID) {
+            var bad = ps[ke];
+            var good = ps[kn];
+            var gg = gs[kn];
+            for (var i = 0u; i < MNEE_EDGE_ITERS; i++) {
+                let mid = 0.5 * (bad + good);
+                let gm = mnee_g(x1, y, c, r, ior, pl, mid);
+                if (gm >= MNEE_INVALID) {
+                    bad = mid;
+                } else {
+                    good = mid;
+                    gg = gm;
+                }
+            }
+            if (good != ps[kn]) {
+                ps[ke] = good;
+                gs[ke] = gg;
+            }
+        }
     }
     for (var k = 0u; k < MNEE_SAMPLES; k++) {
         let ga = gs[k];
@@ -225,8 +255,8 @@ fn mnee_solve(x1: vec3<f32>, y: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, pl: M
         if (abs(ga) >= MNEE_G_BRACKET || abs(gb) >= MNEE_G_BRACKET) {
             continue;
         }
-        let pa = -pl.phi_max + step * f32(k);
-        let pb = pa + step;
+        let pa = ps[k];
+        let pb = ps[k + 1u];
         if (sign(ga) != sign(gb)) {
             mnee_push(&roots, mnee_refine(x1, y, c, r, ior, pl, pa, pb));
             continue;
