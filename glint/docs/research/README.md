@@ -12,9 +12,9 @@ floor region under the water sphere (24 seeds; software adapter timings).
 
 | Technique | Note | Unbiased (vs baseline, 16 × 512 spp) | Equal spp | Equal time |
 |---|---|---|---|---|
-| Manifold NEE (planar, MIS) | [manifold-nee.md](manifold-nee.md) | +0.3σ | 6.47× | **3.1–3.4×** (software adapter; phone timing pending) |
-| Path guiding | [path-guiding.md](path-guiding.md) | −0.4σ | 0.93× | 0.43× |
-| MNEE + guiding | both | +1.1σ | 5.52× | 2.24× |
+| Manifold NEE (planar, MIS) | [manifold-nee.md](manifold-nee.md) | +0.3σ | 6.47× | **3.1–3.4×** software; ≈4.6× iPhone (derived) |
+| Path guiding | [path-guiding.md](path-guiding.md) | −0.4σ | 0.93× | 0.43× software; ≈0.47× iPhone |
+| MNEE + guiding | both | +1.1σ | 5.52× | 2.24× software; ≈2.3× iPhone |
 
 M6's acceptance criterion (measurable equal-time variance reduction on the
 glass-and-water caustic scene) is met by manifold NEE. Path guiding is

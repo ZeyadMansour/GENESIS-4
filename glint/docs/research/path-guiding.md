@@ -54,6 +54,9 @@ software adapter.
 | MNEE, equal time (for reference) | 15 | 0.199 | 0.096 | 0.0191 | 3.42× |
 | MNEE + guiding, equal time | 11 | 0.303 | 0.094 | 0.0286 | 2.24× |
 
+On an iPhone GPU (full frame, see `manifold-nee.md`) guiding costs 1.96× per sample, which gives
+about 0.47× at equal time (derived from the equal-spp variance above).
+
 **Result: negative on this scene.** Guiding costs about 1.7× per sample (training records,
 deposits, and the per-frame build) and does not lower per-sample variance, so it loses at equal
 time.
