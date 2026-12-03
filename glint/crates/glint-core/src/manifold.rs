@@ -362,6 +362,45 @@ pub fn mnee_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
     albedo / std::f64::consts::PI * t * g * LIGHT_RADIANCE * light_area() * f64::from(trials)
 }
 
+/// Biased fixed-budget variant (Zeltner et al. 2020, Alg. 3 style): spend exactly `budget` walks
+/// per light sample instead of rediscovering until success. The first converged chain `s` is the
+/// one estimated; its weight is `budget / hits`, where `hits` counts how many of the `budget`
+/// walks returned to `s` (so `hits ≥ 1`). The reciprocal of a count-based probability estimate is
+/// biased (Jensen), and the estimator's expectation is not exactly the integral. The bias is
+/// measured in the tests rather than assumed.
+pub fn mnee_biased_estimate(rng: &mut Rng, x1: V3, albedo: f64, budget: u32) -> f64 {
+    let u = rng.next_f64() * 2.0 - 1.0;
+    let v = rng.next_f64() * 2.0 - 1.0;
+    let y = [u * LIGHT_HALF, LIGHT_Y, v * LIGHT_HALF];
+
+    let budget = budget.max(1);
+    let mut first: Option<[V3; 2]> = None;
+    let mut hits = 0u32;
+    for _ in 0..budget {
+        let seed = sample_seed(rng, x1, y);
+        let Some(r) = walk(x1, y, seed) else {
+            continue;
+        };
+        match first {
+            None => {
+                first = Some(r);
+                hits = 1;
+            }
+            Some(s) if same_solution(r, s) => hits += 1,
+            Some(_) => {}
+        }
+    }
+    let Some(s) = first else {
+        return 0.0;
+    };
+    let Some(g) = generalized_geometry(x1, s, y) else {
+        return 0.0;
+    };
+    let t = transmittance(x1, s);
+    let weight = f64::from(budget) / f64::from(hits);
+    albedo / std::f64::consts::PI * t * g * LIGHT_RADIANCE * light_area() * weight
+}
+
 /// Brute-force reference for the same caustic: cosine-weighted-free uniform hemisphere sampling
 /// at `x1`, tracing the refractive chain to the light. Returns the grey caustic radiance.
 pub fn brute_force_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
@@ -719,5 +758,51 @@ mod checks {
             "equal-time efficiency ratio (brute var·t / MNEE var·t) = {:.3}",
             (vb * t_b) / (vm * t_m)
         );
+    }
+
+    /// Equal-time sweep of the biased fixed-budget estimator against a high-sample brute-force
+    /// reference. Prints mean bias, variance, time and var·t per budget.
+    #[test]
+    #[ignore]
+    fn biased_equal_time_sweep_at_floor_centre() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let albedo = 0.8;
+        let n = 200_000usize;
+
+        let mut rng = Rng::new(7);
+        let reference: f64 = (0..5_000_000)
+            .map(|_| brute_force_estimate(&mut rng, x1, albedo))
+            .sum::<f64>()
+            / 5_000_000.0;
+
+        let mut rng = Rng::new(102);
+        let t0 = Instant::now();
+        let b: Vec<f64> = (0..n)
+            .map(|_| brute_force_estimate(&mut rng, x1, albedo))
+            .collect();
+        let t_b = t0.elapsed().as_secs_f64() / n as f64;
+        let (_, vb) = stats(&b);
+        eprintln!(
+            "reference (5M brute) mean {reference:.5} | brute n={n}: var {vb:.4} t {:.2} µs var·t {:.3e}",
+            t_b * 1e6,
+            vb * t_b
+        );
+
+        for budget in [4u32, 16, 64, 256] {
+            let mut rng = Rng::new(200 + u64::from(budget));
+            let t0 = Instant::now();
+            let m: Vec<f64> = (0..n)
+                .map(|_| mnee_biased_estimate(&mut rng, x1, albedo, budget))
+                .collect();
+            let t_m = t0.elapsed().as_secs_f64() / n as f64;
+            let (mm, vm) = stats(&m);
+            let bias = mm - reference;
+            eprintln!(
+                "biased M={budget:>3}: mean {mm:.5} (bias {bias:+.5}) var {vm:.4} t {:.2} µs var·t {:.3e} | ratio brute/this {:.3}",
+                t_m * 1e6,
+                vm * t_m,
+                (vb * t_b) / (vm * t_m)
+            );
+        }
     }
 }
