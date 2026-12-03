@@ -37,8 +37,9 @@ const MNEE_PHI_RES: f32 = 2e-6;
 // MNEE's share of path space: chains with dω1/dA_y · light_area below this. Chains closer to a
 // caustic fold (where dω1/dA_y diverges and root pairs merge) belong to BSDF sampling alone.
 // Both strategies evaluate this on the chain itself, so the partition never depends on whether
-// two f32 solver runs agree about a near-degenerate root pair.
-const MNEE_JAC_MAX: f32 = 1.0;
+// two f32 solver runs agree about a near-degenerate root pair. 2.0 from the cut-off sweep in
+// docs/research/manifold-nee.md (variance falls up to 2 and is flat beyond; all values unbiased).
+const MNEE_JAC_MAX: f32 = 2.0;
 // Bisection steps locating the silhouette edge of an invalid end sample (step / 2^n).
 const MNEE_EDGE_ITERS: u32 = 12u;
 

@@ -38,8 +38,8 @@ INVALID = 10.0
 ROOT_TOL = 3e-6
 PHI_RES = 2e-6
 EDGE_ITERS = 12
-# MNEE_JAC_MAX; run.sh sets MNEE_JAC_MAX when it checks another cut-off.
-JAC_MAX = float(os.environ.get("MNEE_JAC_MAX", "1.0"))
+# MNEE_JAC_MAX (keep in step with mnee.wgsl); run.sh sets the variable to the cut-off it checks.
+JAC_MAX = float(os.environ.get("MNEE_JAC_MAX", "2.0"))
 
 
 class Solver:
