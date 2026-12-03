@@ -3,7 +3,7 @@
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
 the water sphere it cuts per-pixel variance **3.1–3.4× at equal time** on the software adapter
-(about 4.9× estimated on an iPhone GPU, see below) and 6.5× at equal samples.
+(an estimated 3.2–4.9× on an iPhone GPU, see below) and 6.5× at equal samples.
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
 
@@ -106,15 +106,21 @@ it is a single device with no spread reported.
 
 | Mode | ms / sample | Cost vs baseline | Mpx·spp/s |
 |---|---|---|---|
-| Baseline (NEE + BSDF) | 0.38 | 1.00× | 43.7 |
-| Manifold NEE | 0.50 | 1.32× | 32.8 |
-| Path guiding | 0.63 | 1.66× | 26.2 |
-| MNEE + guiding | 0.75 | 1.97× | 21.8 |
+| Run | Baseline | Manifold NEE | Path guiding | MNEE + guiding |
+|---|---|---|---|---|
+| 1 | 0.38 ms (43.7 Mpx·spp/s) | 0.50 ms (32.8) | 0.63 ms (26.2) | 0.75 ms (21.8) |
+| 2 | 0.25 ms (65.5 Mpx·spp/s) | 0.50 ms (32.8) | 0.63 ms (26.2) | 0.75 ms (21.8) |
 
-MNEE costs 1.32× per sample here, against about 2.1× on the software adapter. The variance per
-sample is a property of the estimator, so it should carry over. **Derived, not measured on the
-phone:** 6.47× equal-sample variance reduction ÷ 1.32× cost ≈ **4.9× at equal time** on this device.
-Path guiding stays a loss on hardware too (1.66× cost, no per-sample variance gain).
+Both runs were the same page on the same phone, median of 5 each. The baseline moved by 34%
+between runs, so the phone's timings are not stable enough for a precise cost ratio. The MNEE,
+guiding and combined rows repeated exactly, which is not explained: either the timer is coarse
+on this device or those rows reused earlier output. Treat the phone numbers as indicative only.
+
+MNEE costs 1.32× per sample against the first baseline and 2.0× against the second, versus about
+2.1× on the software adapter. The variance per sample is a property of the estimator, so it should
+carry over. **Derived, not measured on the phone:** 6.47× equal-sample variance reduction divided
+by that cost gives **≈3.2–4.9× at equal time** on this device. Path guiding stays a loss on
+hardware too (no per-sample variance gain, 1.66–2.5× cost).
 
 ### The bias investigation
 
