@@ -64,11 +64,37 @@ The GPU megakernel baseline is measured separately (`tests/caustic.rs`).
    (Alg. 3, Eq. 8) bounds the trial budget M and trades a small energy loss for much lower variance. That is
    the variant the paper reports for equal-time gains, so it is the next thing to try.
 
+## Biased SMS sweep (Zeltner et al. 2020, Alg. 3)
+
+Implemented as written in the paper (§4.3, Alg. 3): per light sample, run M walks from fresh seeds,
+cluster the converged chains into unique solutions, and sum f · G · T · L_e · A over the unique set with
+no reciprocal-probability weight. Floor point (0.2, 0, 0), albedo 0.8, 200k light samples per budget,
+release build, compared against a 5M-sample brute-force reference (mean 0.89026).
+
+| Budget M | Mean | Bias vs reference | Var/sample | Time/sample | var · t | Brute var·t ÷ this |
+|---|---|---|---|---|---|---|
+| 4 | 0.00349 | −0.8868 | 0.0024 | 20.5 µs | 4.8e-8 | 156 |
+| 16 | 0.01351 | −0.8768 | 0.0093 | 81.7 µs | 7.6e-7 | 9.9 |
+| 64 | 0.04959 | −0.8407 | 0.0353 | 340 µs | 1.2e-5 | 0.63 |
+| 256 | 0.16573 | −0.7245 | 0.1133 | 1376 µs | 1.6e-4 | 0.048 |
+
+Brute force at 200k samples: var 78.4, 0.10 µs/sample, var·t 7.5e-6.
+
+**Result: negative.** The estimator is energy-losing: at M=256 it recovers under 19% of the reference.
+The mean rises by roughly 3–4× per 4× increase in M, so most light samples never find the caustic
+chain within the budget. The very low variance is real, but it is the variance of a value that is
+mostly zero. The var·t ratios near 1 (M=64) are not an efficiency win, because the estimate is wrong by
+94%. No budget gives an accurate estimate, so the equal-time comparison is not valid.
+
+**Diagnosis.** The bottleneck is per-walk success probability, not the weighting. Both the biased and the
+unbiased estimators depend on walks converging to the caustic chain. Until that success rate improves,
+any SMS variant under-samples this scene.
+
 ## Next steps
 
-- Implement Zeltner et al. 2020 Alg. 3 (biased SMS) with a fixed trial budget M, and measure equal-time
-  variance against the same brute-force reference and against the GPU caustic baseline.
-- Measure per-walk success probability with visibility seeds.
+- Measure per-walk success probability with visibility seeds, and find what limits it.
+- Improve seeding (for example, aim the seed at the light sample more tightly, or add a second
+  walk pass) and re-run the Alg. 3 sweep to see whether bias falls to a usable level.
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
