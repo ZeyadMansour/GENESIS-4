@@ -321,7 +321,14 @@ fn caustic_unbiased() {
         let v = means.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (chunks - 1) as f64;
         (m, (v / chunks as f64).sqrt())
     };
-    let (mb, sb) = run(&PathTracerOptions::default());
+    let only = std::env::var("GLINT_UNBIASED_ONLY").unwrap_or_default();
+    let (mb, sb) = if let Ok(v) = std::env::var("GLINT_UNBIASED_BASE") {
+        // A previously measured baseline "mean,se" (saves re-rendering it).
+        let mut it = v.split(',').map(|x| x.parse::<f64>().unwrap());
+        (it.next().unwrap(), it.next().unwrap())
+    } else {
+        run(&PathTracerOptions::default())
+    };
     eprintln!("baseline     : ROI mean {mb:.5} ± {sb:.5} ({chunks} × {spp} spp)");
     for (name, opts) in [
         (
@@ -347,6 +354,9 @@ fn caustic_unbiased() {
             },
         ),
     ] {
+        if !only.is_empty() && only != name {
+            continue;
+        }
         let (m, s) = run(&opts);
         let se = (s * s + sb * sb).sqrt();
         eprintln!(
@@ -354,6 +364,65 @@ fn caustic_unbiased() {
             m - mb,
             (m - mb) / se
         );
+    }
+    assert!(ctx.take_errors().is_empty());
+}
+
+/// Diagnostic: where in the image MNEE and the baseline differ. Prints an 8×8-pixel block
+/// map of (mnee − baseline) / standard error, from independent chunks.
+#[test]
+#[ignore]
+fn caustic_mnee_difference_map() {
+    let Some(ctx) = ctx() else { return };
+    let spp = env_u32("GLINT_UNBIASED_SPP", 512);
+    let chunks = env_u32("GLINT_UNBIASED_CHUNKS", 8);
+    const B: usize = 8;
+    let nb = W / B;
+    let blocks = |img: &[f32]| -> Vec<f64> {
+        let mut v = vec![0.0; nb * nb];
+        for y in 0..W {
+            for x in 0..W {
+                v[(y / B) * nb + x / B] += lum(img, y * W + x) as f64 / (B * B) as f64;
+            }
+        }
+        v
+    };
+    let stats = |opts: &PathTracerOptions| {
+        let runs: Vec<Vec<f64>> = (0..chunks)
+            .map(|c| blocks(&render(&ctx, 50_000 + c, spp, opts).0))
+            .collect();
+        let n = chunks as f64;
+        (0..nb * nb)
+            .map(|k| {
+                let m = runs.iter().map(|r| r[k]).sum::<f64>() / n;
+                let v = runs.iter().map(|r| (r[k] - m) * (r[k] - m)).sum::<f64>() / (n - 1.0);
+                (m, v / n)
+            })
+            .collect::<Vec<_>>()
+    };
+    let b = stats(&PathTracerOptions::default());
+    let m = stats(&PathTracerOptions {
+        mnee: true,
+        ..Default::default()
+    });
+    eprintln!("block mean luminance (baseline), then (mnee - baseline)/se, rows top to bottom:");
+    for y in 0..nb {
+        let row: Vec<String> = (0..nb)
+            .map(|x| format!("{:5.2}", b[y * nb + x].0))
+            .collect();
+        eprintln!("{}", row.join(" "));
+    }
+    for y in 0..nb {
+        let row: Vec<String> = (0..nb)
+            .map(|x| {
+                let k = y * nb + x;
+                format!(
+                    "{:+5.1}",
+                    (m[k].0 - b[k].0) / (m[k].1 + b[k].1).sqrt().max(1e-9)
+                )
+            })
+            .collect();
+        eprintln!("{}", row.join(" "));
     }
     assert!(ctx.take_errors().is_empty());
 }

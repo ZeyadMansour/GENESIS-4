@@ -16,7 +16,8 @@
 //   * refine: at most MNEE_REFINE Illinois (regula falsi) steps per bracket; a root is accepted
 //     if |g| < MNEE_ROOT_TOL.
 // Light-area Jacobian: dω1/dA_y is the inverse determinant of the forward map from directions at
-// x1 to points on the light plane, by central finite differences of the analytic trace.
+// x1 to points on the light plane, from exact ray differentials through both refractions
+// (central differences straddle caustic folds, where the map turns back, and inflate it).
 //
 // Robust fallback (unbiasedness). Chains the solver misses are left to BSDF sampling with weight
 // 1; found chains are MIS-weighted (power heuristic) between MNEE (solid-angle density
@@ -24,15 +25,14 @@
 // probability of the two transmission branches in glass_sample). Every chain is counted once.
 
 const MNEE_SAMPLES: u32 = 24u;
-const MNEE_REFINE: u32 = 10u;
-const MNEE_REFINE_EPS: f32 = 2e-5;
+const MNEE_REFINE: u32 = 20u;
+const MNEE_REFINE_EPS: f32 = 1e-6;
 const MNEE_FOLD_ITERS: u32 = 14u;
 const MNEE_GOLDEN: f32 = 0.618034;
 const MNEE_MAX_CHAINS: u32 = 4u;
 const MNEE_G_BRACKET: f32 = 1.0; // |g| below this <=> the ray points within 90° of y
 const MNEE_INVALID: f32 = 10.0;
-const MNEE_ROOT_TOL: f32 = 1e-4;
-const MNEE_FD_EPS: f32 = 1e-3;
+const MNEE_ROOT_TOL: f32 = 3e-6;
 
 struct MneeChain {
     ok: bool,
@@ -193,6 +193,11 @@ fn mnee_refine(x1: vec3<f32>, y: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, pl: 
 
 fn mnee_push(roots: ptr<function, MneeRoots>, phi: f32) {
     if (phi < MNEE_INVALID && (*roots).n < MNEE_MAX_CHAINS) {
+        for (var i = 0u; i < (*roots).n; i++) {
+            if (abs((*roots).phi[i] - phi) < 1e-4) {
+                return; // the same chain again
+            }
+        }
         (*roots).phi[(*roots).n] = phi;
         (*roots).n += 1u;
     }
@@ -285,48 +290,123 @@ fn mnee_solve(x1: vec3<f32>, y: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, pl: M
     return roots;
 }
 
-// Where the chain leaving x1 along w meets the light plane (point y0, normal nl).
-fn mnee_light_hit(x1: vec3<f32>, w: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, y0: vec3<f32>, nl: vec3<f32>, out_p: ptr<function, vec3<f32>>) -> bool {
-    let ch = mnee_trace(x1, w, c, r, ior);
-    if (!ch.ok) {
+// Ray differentials through the chain (forward-mode chain rule): position o, direction d and
+// their derivatives do_, dd with respect to one tangent perturbation of the start direction.
+struct MneeDiff {
+    ok: bool,
+    o: vec3<f32>,
+    d: vec3<f32>,
+    do_: vec3<f32>,
+    dd: vec3<f32>,
+}
+
+// Advance a ray differential to the sphere: the entry (first root) if `entry`, else the exit of
+// a chord starting on the sphere. The hit point's derivative follows from |x - c|² = r².
+fn mnee_diff_hit(r0: MneeDiff, c: vec3<f32>, r: f32, entry: bool) -> MneeDiff {
+    var out = r0;
+    out.ok = false;
+    var t: f32;
+    if (entry) {
+        let oc = r0.o - c;
+        let b = dot(oc, r0.d);
+        let disc = b * b - (dot(oc, oc) - r * r);
+        if (disc <= 0.0) {
+            return out;
+        }
+        t = -b - sqrt(disc);
+    } else {
+        t = -2.0 * dot(r0.o - c, r0.d);
+    }
+    if (t <= 0.0) {
+        return out;
+    }
+    let x = r0.o + r0.d * t;
+    let xc = x - c;
+    let den = dot(xc, r0.d);
+    if (abs(den) < 1e-12) {
+        return out;
+    }
+    let dt = -dot(xc, r0.do_ + r0.dd * t) / den;
+    out.o = x;
+    out.do_ = r0.do_ + r0.dd * t + r0.d * dt;
+    out.ok = true;
+    return out;
+}
+
+// Refract a ray differential at its current point; n and dn are the facing normal (n·d < 0) and
+// its derivative, eta = n_i / n_t.
+fn mnee_diff_refract(r0: MneeDiff, n: vec3<f32>, dn: vec3<f32>, eta: f32) -> MneeDiff {
+    var out = r0;
+    out.ok = false;
+    let cos_i = -dot(n, r0.d);
+    let k = 1.0 - eta * eta * (1.0 - cos_i * cos_i);
+    if (k <= 0.0) {
+        return out;
+    }
+    let cos_t = sqrt(k);
+    let dcos_i = -(dot(dn, r0.d) + dot(n, r0.dd));
+    let dcos_t = eta * eta * cos_i * dcos_i / cos_t;
+    let a = eta * cos_i - cos_t;
+    out.d = r0.d * eta + n * a;
+    out.dd = r0.dd * eta + n * (eta * dcos_i - dcos_t) + dn * a;
+    out.ok = true;
+    return out;
+}
+
+// Derivative of the point where the chain leaving x1 along w meets the light plane (through y0,
+// normal nl), for the start-direction perturbation dw (perpendicular to w).
+fn mnee_light_deriv(x1: vec3<f32>, w: vec3<f32>, dw: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, y0: vec3<f32>, nl: vec3<f32>, out_dp: ptr<function, vec3<f32>>) -> bool {
+    var rd: MneeDiff;
+    rd.ok = true;
+    rd.o = x1;
+    rd.d = w;
+    rd.do_ = vec3<f32>(0.0);
+    rd.dd = dw;
+    rd = mnee_diff_hit(rd, c, r, true);
+    if (!rd.ok) {
         return false;
     }
-    let den = dot(ch.d3, nl);
+    rd = mnee_diff_refract(rd, (rd.o - c) / r, rd.do_ / r, 1.0 / ior);
+    if (!rd.ok) {
+        return false;
+    }
+    rd = mnee_diff_hit(rd, c, r, false);
+    if (!rd.ok) {
+        return false;
+    }
+    rd = mnee_diff_refract(rd, -(rd.o - c) / r, -rd.do_ / r, ior);
+    if (!rd.ok) {
+        return false;
+    }
+    let den = dot(rd.d, nl);
     if (abs(den) < 1e-8) {
         return false;
     }
-    let t = dot(y0 - ch.x3, nl) / den;
+    let t = dot(y0 - rd.o, nl) / den;
     if (t <= 0.0) {
         return false;
     }
-    *out_p = ch.x3 + ch.d3 * t;
+    let dt = -(dot(rd.do_, nl) + t * dot(rd.dd, nl)) / den;
+    *out_dp = rd.do_ + rd.dd * t + rd.d * dt;
     return true;
 }
 
-// dω1/dA_y for the chain leaving x1 along w (0 on failure).
+// dω1/dA_y for the chain leaving x1 along w (0 on failure): the inverse of the area that a unit
+// solid angle around w covers on the light plane, from exact ray differentials.
 fn mnee_jacobian(x1: vec3<f32>, w: vec3<f32>, c: vec3<f32>, r: f32, ior: f32, y0: vec3<f32>, nl: vec3<f32>) -> f32 {
     let helper = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(w.x) < 0.9);
     let ta = normalize(cross(w, helper));
     let tb = cross(w, ta);
-    let e = MNEE_FD_EPS;
-    var pa: vec3<f32>;
-    var ma: vec3<f32>;
-    var pb: vec3<f32>;
-    var mb: vec3<f32>;
-    if (!mnee_light_hit(x1, normalize(w + ta * e), c, r, ior, y0, nl, &pa)) {
+    var da: vec3<f32>;
+    var db: vec3<f32>;
+    if (!mnee_light_deriv(x1, w, ta, c, r, ior, y0, nl, &da)) {
         return 0.0;
     }
-    if (!mnee_light_hit(x1, normalize(w - ta * e), c, r, ior, y0, nl, &ma)) {
+    if (!mnee_light_deriv(x1, w, tb, c, r, ior, y0, nl, &db)) {
         return 0.0;
     }
-    if (!mnee_light_hit(x1, normalize(w + tb * e), c, r, ior, y0, nl, &pb)) {
-        return 0.0;
-    }
-    if (!mnee_light_hit(x1, normalize(w - tb * e), c, r, ior, y0, nl, &mb)) {
-        return 0.0;
-    }
-    let area_per_sr = abs(dot(cross(pa - ma, pb - mb), nl)) / (4.0 * e * e);
-    if (area_per_sr <= 0.0) {
+    let area_per_sr = abs(dot(cross(da, db), nl));
+    if (!(area_per_sr > 0.0)) {
         return 0.0;
     }
     return 1.0 / area_per_sr;
