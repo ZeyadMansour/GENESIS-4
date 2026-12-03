@@ -237,6 +237,23 @@ mod web {
             Self::with_scene(canvas, &g.scene, 1, false, base).await
         }
 
+        /// Create an engine on a built-in scene by name (see `Scene::builtin`, e.g.
+        /// `glass-water-caustic`). `mode` as in `createScene` (bits 16, 32 and 64 toggle ray
+        /// counting, manifold NEE and path guiding). `tile`: tile edge in pixels; 0 keeps the
+        /// default.
+        #[wasm_bindgen(js_name = createBuiltin)]
+        pub async fn create_builtin(
+            canvas: web_sys::HtmlCanvasElement,
+            name: String,
+            mode: u32,
+            tile: u32,
+        ) -> Result<GlintWeb, JsError> {
+            let scene = Scene::builtin(&name)
+                .ok_or_else(|| JsError::new(&format!("unknown built-in scene {name}")))?;
+            let base = mode_options(mode, tile)?;
+            Self::with_scene(canvas, &scene, 1, false, base).await
+        }
+
         async fn with_scene(
             canvas: web_sys::HtmlCanvasElement,
             scene: &Scene,

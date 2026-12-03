@@ -18,6 +18,13 @@ export interface GlintOptions {
   bruteForce?: boolean;
   /** Two-bounce preview (faster, noisier, not the reference image). Default false. */
   preview?: boolean;
+  /** Built-in scene by name (e.g. `glass-water-caustic`); default: the Cornell box. */
+  builtin?: string;
+  /**
+   * Engine mode bits for a built-in scene: 0 full, 1 preview, 2 ray-traced; plus 16 GPU ray
+   * counting, 32 manifold NEE (M6), 64 path guiding (M6). Default 0.
+   */
+  mode?: number;
   /** Per-frame GPU budget in milliseconds for progressive sampling. */
   frameBudgetMs?: number;
   /** Called after each presented frame. */
@@ -70,7 +77,9 @@ export class Glint {
     if (!('gpu' in navigator)) throw new WebGpuUnavailableError();
     wasmReady ??= init();
     await wasmReady;
-    const engine = await GlintWeb.create(canvas, opts.seed ?? DEFAULT_SEED, opts.bruteForce ?? false, opts.preview ?? false);
+    const engine = opts.builtin !== undefined
+      ? await GlintWeb.createBuiltin(canvas, opts.builtin, opts.mode ?? 0, 0)
+      : await GlintWeb.create(canvas, opts.seed ?? DEFAULT_SEED, opts.bruteForce ?? false, opts.preview ?? false);
     return new Glint(canvas, engine, opts);
   }
 
