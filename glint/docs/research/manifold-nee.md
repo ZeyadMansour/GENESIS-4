@@ -132,12 +132,36 @@ estimator is still 2.2× (M=64) to 5.6× (M=256) less efficient. The best equal-
 is 0.45. This is a near miss, not a win. The constraint change is what made the estimator usable;
 the walk cost per sample is now the limit.
 
+## Walk cost (production walk)
+
+Walk cost experiments, floor point, angle-difference constraint, 50k seeds:
+
+- **Chord Newton** (Jacobian once per walk): success falls from 10.9% to 0.02%. Rejected.
+- **Iteration cap 10** (instead of 40): success 8.7% vs 10.9%, cost per walk about a third lower.
+- **Forward-difference Jacobian** (4 constraint evaluations instead of 8): same success at cap 10,
+  about 22% cheaper per walk.
+
+The production walk is now the forward-difference Newton walk with cap 10. Equal-time check of biased
+SMS at M=64 (100k light samples, same reference and brute-force baseline as above):
+
+| Walk | Mean | Bias | Var/sample | Time/sample | var · t | Brute var·t ÷ this |
+|---|---|---|---|---|---|---|
+| Central Newton, cap 40 | 0.8858 | −0.0045 | 0.0065 | 2572 µs | 1.7e-5 | 0.45 |
+| Forward Newton, cap 10 (production) | 0.8812 | −0.0091 | 0.0083 | 1533 µs | 1.3e-5 | 0.66 |
+
+Brute force: var 77.7, 0.11 µs/sample, var·t 8.4e-6.
+
+**Result.** The cheaper walk improves equal-time efficiency by about 1.5× (brute/this 0.45 → 0.66), but the
+biased estimator is still about 1.5× less efficient than brute force on this scene. It is now close
+enough that the remaining gap may come from the sampler, not the walk: the brute-force baseline here is
+uniform hemisphere sampling, which is much worse than cosine-weighted sampling, so the comparison in the
+renderer may tip the other way. That comparison is next.
+
 ## Next steps
 
-- Cut the walk cost per light sample (Newton iterations per walk, and walks per sample). The
-  biased estimator needs only about M=64 walks to be accurate, so the goal is a cheaper walk, not more
-  samples.
 - Re-measure against the renderer's cosine-weighted BSDF sampling, not uniform hemisphere sampling.
+  This is the baseline that matters for M6.
+- If the biased estimator still loses there, reduce walk cost further (the Jacobian dominates).
 - Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
   comparison in `glint-gpu/tests/caustic.rs`.
 
