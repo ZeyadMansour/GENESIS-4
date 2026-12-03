@@ -1327,4 +1327,77 @@ mod checks {
             (vb * t_b) / (vm * t_m)
         );
     }
+
+    /// Cosine-weighted brute force (the renderer's BSDF sampling): directions drawn with pdf cosθ/π,
+    /// so the Lambertian weight albedo/π · cosθ / pdf reduces to albedo, times the chain's
+    /// transmittance and light radiance when the ray reaches the light.
+    pub fn brute_cosine_estimate(rng: &mut Rng, x1: V3, albedo: f64) -> f64 {
+        // Cosine-weighted hemisphere sample: uniform disk point lifted to the hemisphere.
+        let r = rng.next_f64().sqrt();
+        let phi = 2.0 * std::f64::consts::PI * rng.next_f64();
+        let w = [r * phi.cos(), (1.0 - r * r).sqrt(), r * phi.sin()];
+        let Some(x2) = ray_sphere(x1, w, false) else {
+            return 0.0;
+        };
+        let n2 = sphere_normal(x2);
+        let d1 = norm(sub(x2, x1));
+        let Some(d2) = refract(d1, n2, 1.0 / IOR_WATER) else {
+            return 0.0;
+        };
+        let Some(x3) = ray_sphere(x2, d2, true) else {
+            return 0.0;
+        };
+        let n3 = sphere_normal(x3);
+        let Some(d3) = refract(d2, mul(n3, -1.0), IOR_WATER) else {
+            return 0.0;
+        };
+        if d3[1] <= 0.0 {
+            return 0.0;
+        }
+        let t = (LIGHT_Y - x3[1]) / d3[1];
+        let hit = add(x3, mul(d3, t));
+        if hit[0].abs() > LIGHT_HALF || hit[2].abs() > LIGHT_HALF {
+            return 0.0;
+        }
+        albedo * transmittance(x1, [x2, x3]) * LIGHT_RADIANCE
+    }
+
+    /// Equal-time comparison against the renderer's cosine-weighted BSDF sampling at the floor point:
+    /// mean, variance, time, and var·t for cosine-weighted brute force and the production biased
+    /// estimator at M=64 (angle-difference constraint).
+    #[test]
+    #[ignore]
+    fn equal_time_against_cosine_brute() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let albedo = 0.8;
+        let n = 1_000_000usize;
+        let mut rng = Rng::new(31);
+        let t0 = Instant::now();
+        let c: Vec<f64> = (0..n)
+            .map(|_| brute_cosine_estimate(&mut rng, x1, albedo))
+            .collect();
+        let t_c = t0.elapsed().as_secs_f64() / n as f64;
+        let (mc, vc) = stats(&c);
+        let se_c = (vc / n as f64).sqrt();
+        eprintln!(
+            "cosine brute: mean {mc:.5} ± {se_c:.5} var {vc:.4} t {:.3} µs var·t {:.3e}",
+            t_c * 1e6,
+            vc * t_c
+        );
+
+        let nb = 100_000usize;
+        let mut rng = Rng::new(264);
+        let t0 = Instant::now();
+        let m: Vec<f64> = (0..nb)
+            .map(|_| mnee_biased_with(constraint_angle, &mut rng, x1, albedo, 64))
+            .collect();
+        let t_m = t0.elapsed().as_secs_f64() / nb as f64;
+        let (mm, vm) = stats(&m);
+        eprintln!(
+            "biased M=64 (angle, production walk): mean {mm:.5} var {vm:.4} t {:.1} µs var·t {:.3e} | cosine brute/this {:.3}",
+            t_m * 1e6,
+            vm * t_m,
+            (vc * t_c) / (vm * t_m)
+        );
+    }
 }
