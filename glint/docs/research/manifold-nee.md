@@ -3,7 +3,7 @@
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
 the water sphere it cuts per-pixel variance **3.1–3.4× at equal time** on the software adapter
-(an estimated 3.2–4.9× on an iPhone GPU, see below) and 6.5× at equal samples.
+(hardware timing pending, see below) and 6.5× at equal samples.
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
 
@@ -98,29 +98,17 @@ It removes about 85% of the variance per sample, so it wins by about 3.4× at eq
 the measurable equal-time variance reduction the M6 acceptance criterion asks for. Path guiding
 on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's gain.
 
-### Hardware timing (iPhone GPU)
+### Hardware timing (iPhone GPU): not yet valid
 
-`web/bench.html` (`GlintWeb.createBuiltin`, WebGPU in Safari) times the full 128×128 frame, 8 spp
-per run, median of 5, on one Apple iPhone. This is a full-frame workload, not the floor region, and
-it is a single device with no spread reported.
+`web/bench.html` (`GlintWeb.createBuiltin`, WebGPU in Safari) was run twice on one iPhone. Its
+first version timed runs of 8 samples. Times 8 give whole milliseconds in every row: 2 or 3 ms
+(baseline), 4 ms (MNEE), 5 ms (guiding), 6 ms (both). Safari rounds `performance.now()` to 1 ms,
+so those runs measured mostly rounding (17–50% error per run). That is why three rows repeated
+exactly and the baseline flipped between 2 and 3 ms. No cost ratio can be taken from them.
 
-| Mode | ms / sample | Cost vs baseline | Mpx·spp/s |
-|---|---|---|---|
-| Run | Baseline | Manifold NEE | Path guiding | MNEE + guiding |
-|---|---|---|---|---|
-| 1 | 0.38 ms (43.7 Mpx·spp/s) | 0.50 ms (32.8) | 0.63 ms (26.2) | 0.75 ms (21.8) |
-| 2 | 0.25 ms (65.5 Mpx·spp/s) | 0.50 ms (32.8) | 0.63 ms (26.2) | 0.75 ms (21.8) |
-
-Both runs were the same page on the same phone, median of 5 each. The baseline moved by 34%
-between runs, so the phone's timings are not stable enough for a precise cost ratio. The MNEE,
-guiding and combined rows repeated exactly, which is not explained: either the timer is coarse
-on this device or those rows reused earlier output. Treat the phone numbers as indicative only.
-
-MNEE costs 1.32× per sample against the first baseline and 2.0× against the second, versus about
-2.1× on the software adapter. The variance per sample is a property of the estimator, so it should
-carry over. **Derived, not measured on the phone:** 6.47× equal-sample variance reduction divided
-by that cost gives **≈3.2–4.9× at equal time** on this device. Path guiding stays a loss on
-hardware too (no per-sample variance gain, 1.66–2.5× cost).
+The page now lengthens each mode's runs until one lasts at least 300 ms (rounding error under
+0.5%) and reports every run. Hardware cost ratios are pending a run of that version. Until then,
+the only equal-time figure is the software-adapter 3.1–3.4× above.
 
 ### The bias investigation
 
@@ -156,7 +144,7 @@ places in f32 does not guarantee that.
   sampling still finds them, at full weight).
 - Megakernel only; off in spectral mode, where dispersion splits wavelengths.
 - Timings in the equal-time table are from the software adapter. A hardware GPU changes the cost
-  ratio, not the per-sample variance reduction; see the iPhone timing above.
+  ratio, not the per-sample variance reduction; the iPhone timing above is pending.
 
 ## Stage 1: walk-based specular manifold sampling on the CPU (negative)
 

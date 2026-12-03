@@ -1,6 +1,11 @@
 // Phone benchmark page (standalone build). Same timing method as docs/benchmarks.md:
-// warm up, then the median of five timed runs, each run = one block of samples plus one
+// warm up, then the median of five timed runs, each run = a block of frames plus one
 // GPU sync (a readback), so the time includes the GPU work.
+//
+// Safari rounds performance.now() to whole milliseconds. A run of 8 samples takes only a few
+// ms on a phone GPU, so the first version of this page measured mostly rounding. Each mode now
+// calibrates its run length (frames of FRAME_SPP samples) until one run lasts at least
+// TARGET_RUN_MS, which puts the rounding error under 0.5%.
 import init, { GlintWeb } from './pkg/glint_web.js';
 
 const SCENE = 'glass-water-caustic';
@@ -12,7 +17,9 @@ const MODES: { label: string; mode: number }[] = [
 ];
 // ?quick=1 runs one mode with two samples per run, for checking the page itself.
 const QUICK = new URLSearchParams(location.search).has('quick');
-const SPP_PER_RUN = QUICK ? 2 : 8;
+const FRAME_SPP = QUICK ? 2 : 8;
+const TARGET_RUN_MS = QUICK ? 20 : 300;
+const MAX_FRAMES = 4096;
 const RUNS = QUICK ? 2 : 5;
 const WARMUP_MS = QUICK ? 0 : 1000;
 
@@ -30,12 +37,12 @@ const log = (s: string) => { lines.push(s); logEl.textContent = lines.join('\n')
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const median = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
 
-type Row = { label: string; msPerSample: number; mpxSppPerS: number; runs: number[] };
+type Row = { label: string; msPerSample: number; mpxSppPerS: number; sppPerRun: number; runMs: number[] };
 const results: Row[] = [];
 
-async function timeRun(engine: GlintWeb): Promise<number> {
+async function timeRun(engine: GlintWeb, frames: number): Promise<number> {
   const t0 = performance.now();
-  engine.frame(SPP_PER_RUN);
+  for (let i = 0; i < frames; i++) engine.frame(FRAME_SPP);
   await engine.readRegionMean(0, 0, 1, 1); // GPU sync
   return performance.now() - t0;
 }
@@ -50,15 +57,17 @@ async function benchMode(label: string, mode: number): Promise<Row> {
     }
     // Warm up (pipelines, shader compile, first frames).
     const w0 = performance.now();
-    while (performance.now() - w0 < WARMUP_MS) await timeRun(engine);
-    const runs: number[] = [];
-    for (let i = 0; i < RUNS; i++) {
-      runs.push((await timeRun(engine)) / SPP_PER_RUN);
-    }
-    const ms = median(runs);
+    while (performance.now() - w0 < WARMUP_MS) await timeRun(engine, 1);
+    // Calibrate: double the frames per run until one run lasts TARGET_RUN_MS.
+    let frames = 1;
+    while (frames < MAX_FRAMES && (await timeRun(engine, frames)) < TARGET_RUN_MS) frames *= 2;
+    const spp = frames * FRAME_SPP;
+    const runMs: number[] = [];
+    for (let i = 0; i < RUNS; i++) runMs.push(await timeRun(engine, frames));
+    const ms = median(runMs) / spp;
     const pixels = canvas.width * canvas.height;
-    const row = { label, msPerSample: ms, mpxSppPerS: pixels / (ms / 1000) / 1e6, runs };
-    log(`${label}: ${ms.toFixed(2)} ms/sample, runs ${runs.map((r) => r.toFixed(2)).join(', ')}`);
+    const row = { label, msPerSample: ms, mpxSppPerS: pixels / (ms / 1000) / 1e6, sppPerRun: spp, runMs };
+    log(`${label}: ${ms.toFixed(3)} ms/sample, ${spp} spp/run, runs ${runMs.map((r) => r.toFixed(0)).join(', ')} ms`);
     return row;
   } finally {
     engine.free();
@@ -69,7 +78,7 @@ function drawRows() {
   rowsEl.replaceChildren();
   for (const r of results) {
     const tr = document.createElement('tr');
-    const cells = [r.label, r.msPerSample.toFixed(2), r.mpxSppPerS.toFixed(1), r.runs.map((x) => x.toFixed(2)).join(' / ')];
+    const cells = [r.label, r.msPerSample.toFixed(3), r.mpxSppPerS.toFixed(1), `${r.sppPerRun} spp: ` + r.runMs.map((x) => x.toFixed(0)).join(' / ') + ' ms'];
     for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.append(td); }
     rowsEl.append(tr);
   }
@@ -103,9 +112,9 @@ runBtn.addEventListener('click', async () => {
 
 copyBtn.addEventListener('click', async () => {
   const text = [
-    `Glint phone benchmark, ${SCENE}, ${canvas.width}x${canvas.height} px, ${SPP_PER_RUN} spp per run, median of ${RUNS}`,
+    `Glint phone benchmark v2, ${SCENE}, ${canvas.width}x${canvas.height} px, runs >= ${TARGET_RUN_MS} ms, median of ${RUNS}`,
     deviceEl.textContent ?? '',
-    ...results.map((r) => `${r.label}: ${r.msPerSample.toFixed(2)} ms/sample, ${r.mpxSppPerS.toFixed(1)} Mpx·spp/s`),
+    ...results.map((r) => `${r.label}: ${r.msPerSample.toFixed(3)} ms/sample, ${r.mpxSppPerS.toFixed(1)} Mpx·spp/s, ${r.sppPerRun} spp/run, runs ${r.runMs.map((x) => x.toFixed(0)).join('/')} ms`),
   ].join('\n');
   try {
     await navigator.clipboard.writeText(text);
