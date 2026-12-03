@@ -1,9 +1,142 @@
-# Manifold next-event estimation for a glass-sphere caustic (M6, stage 2)
+# Manifold next-event estimation for glass-sphere caustics (M6)
 
-Status: CPU reference implemented and validated (`glint-core/src/manifold.rs`). Equal-time
-variance reduction is **not** achieved by this estimator yet. The GPU port is not started.
+Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
+MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
+the water sphere it cuts per-pixel variance **3.4× at equal time** and 6.5× at equal samples.
+Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
+MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
 
-## Method
+The route there had two stages. Stage 1 (general specular manifold sampling with Newton walks, on
+the CPU) was unbiased but never beat the baseline at equal time; it is kept below as a record.
+Stage 2 dropped the general walk for a solver that exploits the sphere's symmetry. That made the
+per-sample cost small enough to win, and it runs on the GPU.
+
+## Stage 2: planar MNEE on the GPU
+
+### Method
+
+The path segment of interest is x1 (a diffuse vertex) → x2 (sphere entry) → x3 (sphere exit) → y
+(a point on the area light). Manifold NEE (Hanika et al. 2015) samples y on the light, then finds
+the specular chains that connect x1 to y.
+
+- **Symmetry reduction.** For a single sphere, the incident ray, both normals and every refracted
+  ray lie in one plane, the plane through x1, the sphere centre c and the light point y. So every
+  chain x1 → sphere → y lies in that plane, and finding chains is a 1D root problem over φ, the
+  in-plane angle of the start direction ω1. φ ranges over the directions from x1 that hit the
+  sphere: |φ| < asin(r / |c − x1|). This replaces the 2D Newton walk of stage 1 with a
+  deterministic 1D search that finds every root.
+- **Residual.** g(φ) is the signed sine of the angle between the exit direction d3 and the
+  direction from x3 to y, measured about the plane normal. Beyond 90° it is extended continuously
+  and monotonically as ±(2 − |sin|), so no atan2 is needed and |g| < 1 holds exactly when the ray
+  points within 90° of y. Chains are the zeros of g.
+- **Bracketing.** g is sampled at 25 angles (MNEE_SAMPLES = 24 cells). A cell whose ends differ
+  in sign is refined with Illinois (modified regula falsi). A cell whose ends share a sign but sit
+  at a local extremum of g heading towards zero may hide a merging pair of roots (a caustic fold).
+  A golden-section search for that extremum stops as soon as g changes sign; the split point then
+  brackets both roots, and each is refined. A slope gate skips extrema too far from zero to reach
+  it.
+- **Silhouette recovery.** The two end samples graze the sphere. In f32 the ray-sphere
+  discriminant there can cancel to zero although the chain exists, so an invalid end sample is
+  bisected inward (MNEE_EDGE_ITERS = 12) to the outermost valid angle. Without this the outermost
+  cells were skipped, and the fold root nearest the silhouette was lost.
+- **Density.** The chain's light-sampling density in solid angle at x1 is
+  p_m = (1/A_light) / J, with J = dω1/dA_y. J is computed exactly with forward-mode ray
+  differentials, propagating two tangent perturbations of ω1 through both refractions to the light
+  plane. The contribution is f · cos θ1 · T · L_e / p_m, where T = (1 − R2)(1 − R3) is the Fresnel
+  transmittance. T is also the probability that glass sampling picks both refraction branches, so
+  the BSDF-side density of the same chain is p_b = p_bsdf(ω1) · T.
+- **Visibility.** Three rays per chain: x1 → x2 and x2 → x3 must hit this sphere at the predicted
+  distance, and x3 → y must be clear.
+- **Where it runs.** At the first non-glass vertex of each path (the visible surface, or the
+  surface seen through glass), when at least three bounces of budget remain. Deeper vertices keep
+  BSDF-only caustics at full weight, so this does not bias the estimator. Not in spectral mode.
+
+### MIS partition
+
+MNEE and BSDF sampling both generate x1 → sphere → light chains, so they are combined with the
+power heuristic. The BSDF side tracks chains with a small state machine (left a diffuse vertex at
+which MNEE ran → entered sphere s → left sphere s → hit an emitter), then weights the emission it
+finds against MNEE.
+
+For the sum to be unbiased, the two strategies have to agree, chain by chain, on which ones MNEE
+owns. The first design re-ran the solver at (x1, y_hit) and matched roots. That turned out to be
+the last source of bias (below). The final design decides ownership from the chain itself: MNEE
+owns a chain exactly when J · A_light < MNEE_JAC_MAX (= 1). Both strategies evaluate that test
+with the same function on the same chain. The BSDF side no longer re-solves, which is also
+cheaper. Near a fold J diverges, so the excluded chains are the ones where MNEE's MIS weight was
+already close to zero. Leaving them to BSDF sampling costs almost nothing in variance.
+
+### Validation
+
+| Check | Result |
+|---|---|
+| GPU roots vs f64 replica (14 fixed light points, floor point (0.3, 0, 0.1)) | identical root sets (2,2,2,2,2,2,2,2,0,2,2,2,2,2 roots) |
+| Mean roots per light sample, same point | GPU 1.853, f64 replica 1.837 (1.276 before silhouette recovery) |
+| Jacobian vs f64 central finite differences, 4 roots | agree to 5 significant digits (e.g. 1.31966 / 1.31966, 0.61238 / 0.61238) |
+| Unbiasedness, ROI mean, 16 × 512 spp chunks | baseline 0.54666 ± 0.00086; MNEE 0.54701 ± 0.00090 (difference +0.3σ) |
+| Unbiasedness, MNEE + path guiding | 0.54802 ± 0.00089 (difference +1.1σ) |
+
+### Equal-sample and equal-time comparison
+
+`caustic_techniques` measures per-pixel luminance variance across 24 independent seeds, averaged
+over the floor region under the water sphere (pixels x 48–80, y 74–88 of 128²). Times are render
+plus readback per run on the software adapter (lavapipe), so the absolute times are indicative
+only. Equal time means floor(32 · t_baseline / t_technique) spp.
+
+| Config | spp | Variance | Time (s) | var · t | Variance reduction |
+|---|---|---|---|---|---|
+| Baseline (NEE + BSDF, MIS) | 32 | 0.680 | 0.090 | 0.0612 | 1.00× |
+| MNEE, equal spp | 32 | 0.105 | 0.188 | 0.0197 | 6.47× |
+| **MNEE, equal time** | **15** | **0.199** | **0.096** | **0.0191** | **3.42×** |
+| MNEE + guiding, equal spp | 32 | 0.123 | 0.252 | 0.0310 | 5.52× |
+| MNEE + guiding, equal time | 11 | 0.303 | 0.094 | 0.0286 | 2.24× |
+
+MNEE costs about 2.1× the baseline per sample (the solver plus three visibility rays per chain).
+It removes about 85% of the variance per sample, so it wins by about 3.4× at equal time. This is
+the measurable equal-time variance reduction the M6 acceptance criterion asks for. Path guiding
+on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's gain.
+
+### The bias investigation
+
+The first GPU version was 4× better at equal samples but biased: +0.0083 ± 0.0011 (+7.5σ) on the
+ROI mean. The reference was not the cause (independent baseline chunks agree), and neither were
+the RNG, the root tolerance or the Jacobian step. Two defects were found and fixed, in this order:
+
+1. **Missed roots at the silhouette.** Holding the floor point and light point fixed, the GPU
+   found 1 root where the f64 replica found 2 at 8 of 14 light points. The missing root sat in the
+   outermost bracket cell, whose grazing end sample failed the f32 ray-sphere test (the
+   discriminant cancels to zero). Fixed by silhouette recovery (above). The root sets then
+   matched, but the bias barely moved (+0.0079, +6.7σ). That fits the design: a root missed by
+   both strategies drops out of both consistently.
+2. **Ownership decided by two solver runs.** With MNEE alone (no MIS) the bias was +0.0067 ±
+   0.0036. The Fresnel conventions, the 1/η² radiance factors and the BSDF pdfs all matched, and
+   the Jacobian was exact, so the per-chain contributions were right. A per-block bias map put the
+   significant excess in the caustic focus, where root pairs nearly merge. There, whether a pair
+   exists depends on a tiny dip of g, and the two inlined solver call sites (the MNEE side and the
+   BSDF-side re-solve) are not guaranteed to round identically in f32. Wherever MNEE found a root
+   the re-solve did not, the chain was counted by both strategies. Fixed by the ownership test on
+   the chain itself (above): bias +0.00035 ± 0.00125 (+0.3σ).
+
+The lesson for GPU MIS: a weight that depends on a discrete decision (a root found or not) must be
+computed so both strategies are guaranteed to reach the same decision. Recomputing it in two
+places in f32 does not guarantee that.
+
+### Limits
+
+- Single spheres only: the planar reduction needs a sphere. Chains through two interfaces of
+  general meshes need the stage 1 machinery (or Zeltner et al.'s specular manifold sampling) and
+  are not handled.
+- One sphere per chain: chains that pass through two spheres are not sampled by MNEE (BSDF
+  sampling still finds them, at full weight).
+- Megakernel only; off in spectral mode, where dispersion splits wavelengths.
+- Timings are from the software adapter. A hardware GPU will change the cost ratio, though not the
+  per-sample variance reduction.
+
+## Stage 1: walk-based specular manifold sampling on the CPU (negative)
+
+Kept as the record of what did not work. CPU reference: `glint-core/src/manifold.rs`.
+
+### Method
 
 Chain: x1 (diffuse floor point, fixed), x2 (sphere entry), x3 (sphere exit), y (light point, sampled).
 
@@ -24,7 +157,7 @@ Chain: x1 (diffuse floor point, fixed), x2 (sphere entry), x3 (sphere exit), y (
   downward ray from y meets the sphere. Uniform seeds over the whole sphere were tried first and
   failed (below).
 
-## Validation
+### Validation
 
 | Check | Result |
 |---|---|
@@ -39,7 +172,7 @@ Chain: x1 (diffuse floor point, fixed), x2 (sphere entry), x3 (sphere exit), y (
 
 The MNEE expectation agrees with brute force within one standard error at both points.
 
-## Equal-time result (negative)
+### Equal-time result (negative)
 
 Single-thread CPU, floor point (0.2, 0, 0), 200k samples each, albedo 0.8 (`checks::equal_time_efficiency_at_floor_centre`):
 
@@ -52,7 +185,7 @@ At equal time the MNEE estimator is about 2500× worse in var · t. The brute-fo
 hemisphere sampling, not the renderer's cosine-weighted BSDF sampling, so this is not yet the M6 baseline.
 The GPU megakernel baseline is measured separately (`tests/caustic.rs`).
 
-## Diagnosis
+### Diagnosis
 
 1. **Seeds.** Uniform seeds over the sphere almost never converge to the caustic chains: 1 of 15 brute-force
    chains was found in 20 000 walks. Visibility seeds fixed this (15 of 15).
@@ -64,7 +197,7 @@ The GPU megakernel baseline is measured separately (`tests/caustic.rs`).
    (Alg. 3, Eq. 8) bounds the trial budget M and trades a small energy loss for much lower variance. That is
    the variant the paper reports for equal-time gains, so it is the next thing to try.
 
-## Biased SMS sweep (Zeltner et al. 2020, Alg. 3)
+### Biased SMS sweep (Zeltner et al. 2020, Alg. 3)
 
 Implemented as written in the paper (§4.3, Alg. 3): per light sample, run M walks from fresh seeds,
 cluster the converged chains into unique solutions, and sum f · G · T · L_e · A over the unique set with
@@ -90,7 +223,7 @@ mostly zero. The var·t ratios near 1 (M=64) are not an efficiency win, because 
 unbiased estimators depend on walks converging to the caustic chain. Until that success rate improves,
 any SMS variant under-samples this scene.
 
-## Walk diagnosis and the angle-difference constraint
+### Walk diagnosis and the angle-difference constraint
 
 Per-walk breakdown on visibility seeds (200k walks, floor point). The half-vector constraint converged
 to a root for 98% of walks, but 96% of those roots were back-facing (the chain "enters" from inside the
@@ -109,7 +242,7 @@ Two changes, following Zeltner et al. 2020 §4.4:
 Paired walk success (same seeds, 200k): half-vector 8.7%, angle-difference 10.6%. A refraction-consistent
 seed (x3 at the exit of the refracted ray through x2) did not help in either case.
 
-## Biased SMS sweep, angle-difference constraint (Zeltner et al. 2020, Alg. 3)
+### Biased SMS sweep, angle-difference constraint (Zeltner et al. 2020, Alg. 3)
 
 Same setup as above (floor point (0.2, 0, 0), albedo 0.8, release build), 100k light samples per
 row, against the 5M-sample brute-force reference (mean 0.89026). The table includes both constraints.
@@ -132,7 +265,7 @@ estimator is still 2.2× (M=64) to 5.6× (M=256) less efficient. The best equal-
 is 0.45. This is a near miss, not a win. The constraint change is what made the estimator usable;
 the walk cost per sample is now the limit.
 
-## Walk cost (production walk)
+### Walk cost (production walk)
 
 Walk cost experiments, floor point, angle-difference constraint, 50k seeds:
 
@@ -157,7 +290,7 @@ enough that the remaining gap may come from the sampler, not the walk: the brute
 uniform hemisphere sampling, which is much worse than cosine-weighted sampling, so the comparison in the
 renderer may tip the other way. That comparison is next.
 
-## Equal-time against cosine-weighted BSDF sampling
+### Equal-time against cosine-weighted BSDF sampling
 
 The renderer samples the BSDF cosine-weighted, so this is the baseline that matters for M6. It is
 implemented at the floor point (`brute_cosine_estimate`): the Lambertian weight reduces to albedo times
@@ -177,7 +310,7 @@ dominates. On this scene the manifold estimator does not beat the renderer's bas
 criterion (measurable equal-time variance reduction over baseline on the glass-and-water caustic) is not
 met by these experiments.
 
-## Walk-cost levers tried after the cosine comparison
+### Walk-cost levers tried after the cosine comparison
 
 - **Broyden updates** (Jacobian once, then rank-one secant updates per step): success 0% at cap 10 and
   0.5% at cap 20, against about 9–11% for forward Newton. The updates are applied in tangent coordinates
@@ -186,7 +319,7 @@ met by these experiments.
   4, residual 1, line search at least 1), removing the Jacobian's 4 would give at most about 1.7× per walk.
   The gap to the cosine baseline is about 3.5×, so the analytic Jacobian cannot close it on its own.
 
-## Table-seeded biased SMS (conditional result)
+### Table-seeded biased SMS (conditional result)
 
 Walks are seeded from solutions precomputed for a 9×9 grid of light points (128 unique solutions in total,
 found with 300 walks per grid point). Each light sample's walks start from its nearest grid point's
@@ -214,7 +347,7 @@ than the cosine baseline per sample, but only with the build cost amortised over
 per shading point. At renderer-typical per-point counts it loses. This is the strongest manifold result so
 far and the first to beat the baseline at all, but it is not a practical win yet.
 
-## Table build cost (amortisation test)
+### Table build cost (amortisation test)
 
 Table-seeded biased SMS at M=16, 20k light samples per row, floor point. Build time is amortised over 64
 samples per shading point, as a renderer would with 64 samples per pixel:
@@ -234,26 +367,21 @@ therefore not a win for a renderer at realistic sample counts. The only regime w
 samples per shading point, which is not the renderer's operating point. Sharing one table across nearby
 floor points was not tested. That is the only lever left, and it is a new, untested assumption.
 
-## Conclusion (M6)
+### Stage 1 conclusion
 
-On the glass-and-water caustic scene, with the measurements above, no manifold sampler beats the renderer's
-cosine-weighted baseline at equal time at realistic samples per point. The best per-sample result (table-seeded,
-about 8× better) does not survive amortisation. M6 is recorded as a negative result on this scene. The
-CPU reference, walk diagnostics and equal-time comparisons are all committed and reproducible from the
-tests named above. The GPU port and renderer toggle were not started, since the CPU result does not justify
-them.
-
-## Next steps
-
-- None on this scene unless the decision changes. Options that would reopen M6: test a table shared across
-  nearby floor points, or a sampler outside this family.
-- Only after an equal-time win on the CPU reference: port to WGSL, add the toggle, and add the GPU
-  comparison in `glint-gpu/tests/caustic.rs`.
+No walk-based manifold sampler beat the cosine-weighted baseline at equal time at realistic
+samples per point. The best per-sample result (table-seeded, about 8× better) did not survive
+amortisation, because the walk's success probability, not the weighting, was the bottleneck. Stage 2
+removed the walk entirely: on a sphere the symmetry gives a 1D search that finds every root
+deterministically.
 
 ## References
 
 - Jakob, W. & Marschner, S. 2012. Manifold Exploration. ACM TOG 31(4), article 58. Eqs. 2, 5–9.
 - Zeltner, T., Georgiev, I. & Jakob, W. 2020. Specular Manifold Sampling for Rendering High-Frequency
   Caustics and Glints. ACM TOG 39(4), article 149. Eqs. 1–12, Algs. 1–3.
-- Hanika, J., Droske, M. & Fascione, L. 2015. Manifold Next Event Estimation. (Not read; its formulas are
-  not used here.)
+- Hanika, J., Droske, M. & Fascione, L. 2015. Manifold Next Event Estimation. Computer Graphics Forum
+  34(4). Stage 2 follows its structure (sample the light point, solve for the specular chain, weight
+  by the chain's Jacobian); the planar solver and the ownership test are specific to this work.
+- Veach, E. & Guibas, L. 1995. Optimally Combining Sampling Techniques for Monte Carlo Rendering. The
+  power heuristic used for the MIS partition.

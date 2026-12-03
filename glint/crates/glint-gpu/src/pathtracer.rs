@@ -50,9 +50,10 @@ pub struct PathTracerOptions {
     /// Off gives the M1 BSDF-only estimator (for variance comparisons).
     pub use_nee: bool,
     /// Manifold next-event estimation for caustics through smooth glass spheres (M6,
-    /// docs/research/manifold-nee.md). At each diffuse vertex a light point is sampled and every
-    /// refractive chain through each glass sphere is found by a symmetry-reduced 1D solve; the
-    /// result is MIS-combined with BSDF sampling, so the estimator stays unbiased. Off by default.
+    /// docs/research/manifold-nee.md). At the first non-glass vertex of each path a light point
+    /// is sampled and every refractive chain through each glass sphere is found by a
+    /// symmetry-reduced 1D solve; the result is MIS-combined with BSDF sampling over a partition
+    /// decided on the chain itself, so the estimator stays unbiased. Off by default.
     /// Megakernel only.
     pub mnee: bool,
     /// Path guiding (M6, docs/research/path-guiding.md): a spatial grid of directional
