@@ -3,7 +3,7 @@
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
 the water sphere it cuts per-pixel variance **3.1–3.8× at equal time** on the software adapter
-(an estimated 4.7–5.2× on an iPhone GPU, derived; see below) and 6.7–7.4× at equal samples, with
+(an estimated 4.7–5.3× on an iPhone GPU, derived; see below) and 6.7–7.4× at equal samples, with
 the ownership cut-off MNEE_JAC_MAX = 2 (raised from 1 after the cut-off sweep below).
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
@@ -146,29 +146,30 @@ gain.
 
 ### Hardware timing (iPhone GPU)
 
-`web/bench.html` (`GlintWeb.createBuiltin`, WebGPU in Safari) on one Apple iPhone: the full 128×128
-frame, each mode's runs lengthened until one lasts at least 300 ms, median of 5.
+`web/bench.html` (`GlintWeb.createBuiltin`, WebGPU in Safari) on one Apple iPhone, cut-off 2: the
+full 128×128 frame, each mode's runs lengthened until one lasts at least 300 ms, median of 5.
 
 | Mode | ms / sample | Cost vs baseline | spp / run | Runs (ms) |
 |---|---|---|---|---|
-| Baseline (NEE + BSDF) | 0.285 | 1.00× | 1024 | 289 / 293 / 295 / 287 / 292 |
-| Manifold NEE | 0.402 | 1.41× | 1024 | 407 / 412 / 412 / 412 / 410 |
-| Path guiding | 0.558 | 1.96× | 1024 | 568 / 566 / 574 / 576 / 571 |
-| MNEE + guiding | 0.678 | 2.38× | 512 | 347 / 346 / 348 / 347 / 345 |
+| Baseline (NEE + BSDF) | 0.287 | 1.00× | 2048 | 587 / 584 / 587 / 587 / 590 |
+| Manifold NEE | 0.403 | 1.40× | 1024 | 408 / 415 / 414 / 413 / 412 |
+| Path guiding | 0.560 | 1.95× | 1024 | 570 / 566 / 574 / 576 / 573 |
+| MNEE + guiding | 0.682 | 2.38× | 512 | 349 / 349 / 352 / 351 / 348 |
 
-Runs within a mode agree to about 3%, and Safari's 1 ms timer rounding is under 0.4% of a run.
-MNEE costs 1.41× per sample here, against about 2.1× on the software adapter. These phone runs
-used the first cut-off of 1; the software-adapter cost ratio did not change with the switch to 2,
-so the phone ratios are taken to carry over (not re-measured on the phone).
+Runs within a mode agree to about 1%, and Safari's 1 ms timer rounding is under 0.3% of a run.
+MNEE costs 1.40× per sample here, against about 2.0–2.1× on the software adapter.
 
 **Derived, not measured on the phone:** the per-sample variance reduction is a property of the
-estimator, so combining the software-adapter equal-sample figures with these costs gives, at equal
-time on this iPhone (cut-off 2, three seed sets): MNEE 6.65–7.40 / 1.41 ≈ **4.7–5.2×**, MNEE +
-guiding 6.02–7.24 / 2.38 ≈ 2.5–3.0×, and path guiding 0.93–1.03 / 1.96 ≈ 0.47–0.53×. Limits: one device and one session; the cost is for the full frame,
-while the variance is for the floor region under the sphere.
+estimator, so combining the software-adapter equal-sample figures (three seed sets, cut-off 2)
+with these costs gives, at equal time on this iPhone: MNEE 6.65–7.40 / 1.40 ≈ **4.7–5.3×**,
+MNEE + guiding 6.02–7.24 / 2.38 ≈ **2.5–3.0×**, and path guiding 0.93–1.03 / 1.95 ≈ **0.48–0.53×**.
+Limits: one device and one session; the cost is for the full frame, while the variance is for the
+floor region under the sphere.
 
-An earlier version of the page timed runs of 8 samples, which on the phone took 2–6 ms. Safari
-rounds `performance.now()` to 1 ms, so those results were mostly rounding and are not used.
+Earlier phone runs are not used. The first version timed runs of 8 samples, which on the phone took
+2–6 ms; Safari rounds `performance.now()` to 1 ms, so those were mostly rounding. The second
+version (cut-off 1) gave a baseline of 0.25 or 0.38 ms on two runs of the same page, which is the
+same rounding problem at a longer run, so its ratios were not used either.
 
 ### The bias investigation
 

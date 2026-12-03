@@ -13,9 +13,9 @@ timings; iPhone figures derived from measured phone cost ratios).
 
 | Technique | Note | Unbiased (vs baseline, 16 × 512 spp) | Equal spp | Equal time |
 |---|---|---|---|---|
-| Manifold NEE (planar, MIS; cut-off 2) | [manifold-nee.md](manifold-nee.md) | +1.2σ (fresh seeds +0.5σ) | 6.7–7.4× | **3.1–3.8×** software; ≈4.7–5.2× iPhone (derived) |
+| Manifold NEE (planar, MIS; cut-off 2) | [manifold-nee.md](manifold-nee.md) | +1.2σ (fresh seeds +0.5σ) | 6.7–7.4× | **3.1–3.8×** software; ≈4.7–5.3× iPhone (derived) |
 | Path guiding | [path-guiding.md](path-guiding.md) | −0.4σ | 0.93–1.03× | 0.43–0.56× software; ≈0.47–0.53× iPhone |
-| MNEE + guiding | both | +1.3σ | 6.0–7.2× | 2.4–3.2× software; ≈2.5–3.0× iPhone |
+| MNEE + guiding | both | +1.3σ | 6.0–7.2× | 2.4–3.2× software; ≈2.5–3.0× iPhone (derived) |
 
 M6's acceptance criterion (measurable equal-time variance reduction on the
 glass-and-water caustic scene) is met by manifold NEE. Path guiding is
