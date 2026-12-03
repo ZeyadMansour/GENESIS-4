@@ -12,7 +12,7 @@ floor region under the water sphere (24 seeds; software adapter timings).
 
 | Technique | Note | Unbiased (vs baseline, 16 × 512 spp) | Equal spp | Equal time |
 |---|---|---|---|---|
-| Manifold NEE (planar, MIS) | [manifold-nee.md](manifold-nee.md) | +0.3σ | 6.47× | **3.1–3.4×** |
+| Manifold NEE (planar, MIS) | [manifold-nee.md](manifold-nee.md) | +0.3σ | 6.47× | **3.1–3.4×** software; ≈4.9× est. iPhone (1.32× cost, derived) |
 | Path guiding | [path-guiding.md](path-guiding.md) | −0.4σ | 0.93× | 0.43× |
 | MNEE + guiding | both | +1.1σ | 5.52× | 2.24× |
 

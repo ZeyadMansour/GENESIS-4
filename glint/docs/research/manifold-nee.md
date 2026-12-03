@@ -2,7 +2,8 @@
 
 Status: **done.** On the `glass-water-caustic` scene the GPU estimator (planar manifold NEE,
 MIS-combined with BSDF sampling) is unbiased against the baseline. Inside the floor region under
-the water sphere it cuts per-pixel variance **3.1–3.4× at equal time** and 6.5× at equal samples.
+the water sphere it cuts per-pixel variance **3.1–3.4× at equal time** on the software adapter
+(about 4.9× estimated on an iPhone GPU, see below) and 6.5× at equal samples.
 Toggle: `PathTracerOptions::mnee` (megakernel; off by default). Shader: `common/mnee.wgsl` and the
 MNEE block in `kernels/pathtrace.wgsl`. Measurements: `glint-gpu/tests/caustic.rs`.
 
@@ -97,6 +98,24 @@ It removes about 85% of the variance per sample, so it wins by about 3.4× at eq
 the measurable equal-time variance reduction the M6 acceptance criterion asks for. Path guiding
 on its own is in `path-guiding.md`. Here it adds cost without adding to MNEE's gain.
 
+### Hardware timing (iPhone GPU)
+
+`web/bench.html` (`GlintWeb.createBuiltin`, WebGPU in Safari) times the full 128×128 frame, 8 spp
+per run, median of 5, on one Apple iPhone. This is a full-frame workload, not the floor region, and
+it is a single device with no spread reported.
+
+| Mode | ms / sample | Cost vs baseline | Mpx·spp/s |
+|---|---|---|---|
+| Baseline (NEE + BSDF) | 0.38 | 1.00× | 43.7 |
+| Manifold NEE | 0.50 | 1.32× | 32.8 |
+| Path guiding | 0.63 | 1.66× | 26.2 |
+| MNEE + guiding | 0.75 | 1.97× | 21.8 |
+
+MNEE costs 1.32× per sample here, against about 2.1× on the software adapter. The variance per
+sample is a property of the estimator, so it should carry over. **Derived, not measured on the
+phone:** 6.47× equal-sample variance reduction ÷ 1.32× cost ≈ **4.9× at equal time** on this device.
+Path guiding stays a loss on hardware too (1.66× cost, no per-sample variance gain).
+
 ### The bias investigation
 
 The first GPU version was 4× better at equal samples but biased: +0.0083 ± 0.0011 (+7.5σ) on the
@@ -130,8 +149,8 @@ places in f32 does not guarantee that.
 - One sphere per chain: chains that pass through two spheres are not sampled by MNEE (BSDF
   sampling still finds them, at full weight).
 - Megakernel only; off in spectral mode, where dispersion splits wavelengths.
-- Timings are from the software adapter. A hardware GPU will change the cost ratio, though not the
-  per-sample variance reduction.
+- Timings in the equal-time table are from the software adapter. A hardware GPU changes the cost
+  ratio, not the per-sample variance reduction; see the iPhone timing above.
 
 ## Stage 1: walk-based specular manifold sampling on the CPU (negative)
 
