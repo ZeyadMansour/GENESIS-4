@@ -1616,4 +1616,36 @@ mod checks {
             );
         }
     }
+
+    /// Table build cost against walks per grid point, and the table-seeded estimate at M=16 for each.
+    /// Amortised time per sample for N=64 samples per shading point is reported alongside.
+    #[test]
+    #[ignore]
+    fn table_build_cost_vs_walks() {
+        let x1: V3 = [0.2, 0.0, 0.0];
+        let albedo = 0.8;
+        let n = 20_000usize;
+        for walks in [20usize, 40, 100, 300] {
+            let mut rng = Rng::new(41);
+            let t0 = Instant::now();
+            let table = build_table(&mut rng, x1, walks);
+            let t_build = t0.elapsed().as_secs_f64();
+            let sols: usize = table.iter().map(|t| t.len()).sum();
+            let mut rng = Rng::new(77);
+            let t0 = Instant::now();
+            let est: Vec<f64> = (0..n)
+                .map(|_| mnee_table_estimate(&mut rng, x1, albedo, 16, &table))
+                .collect();
+            let t_s = t0.elapsed().as_secs_f64() / n as f64;
+            let (mu, vu) = stats(&est);
+            let t_amort = t_s + t_build / 64.0;
+            eprintln!(
+                "walks/point {walks:>3}: build {t_build:.3} s, solutions {sols} | mean {mu:.5} (bias {:+.5}) var {vu:.4} | sample {:.1} µs, amortised over 64 {:.1} µs | var·t amortised {:.3e} (cosine baseline 3.6e-6)",
+                mu - 0.89026,
+                t_s * 1e6,
+                t_amort * 1e6,
+                vu * t_amort
+            );
+        }
+    }
 }
