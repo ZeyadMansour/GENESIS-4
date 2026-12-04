@@ -74,6 +74,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      # Chromium's GPU process needs a Vulkan driver with surface support to present WebGPU
+      # canvases; without it compute works but the first canvas frame loses the device.
+      - name: Install Mesa lavapipe (software Vulkan for Chromium)
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -103,8 +107,6 @@ jobs:
           npm run build:lib
       - name: Browser smoke test (headless Chromium, WebGPU via SwiftShader)
         working-directory: glint/web
-        env:
-          DEBUG: pw:browser # echo Chromium's stderr (GPU process crashes)
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
