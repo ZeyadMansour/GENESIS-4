@@ -84,7 +84,7 @@ export async function checkSupport(): Promise<{ ok: true; adapter: string } | { 
         reason: 'WebGPU is present but no GPU adapter is available (hardware acceleration off, or the GPU is blocklisted).',
       };
     }
-    const info = (adapter as GPUAdapter & { info?: GPUAdapterInfo }).info;
+    const info = (adapter as unknown as { info?: { vendor: string; architecture: string } }).info;
     return { ok: true, adapter: info ? `${info.vendor} ${info.architecture}`.trim() || 'unknown' : 'unknown' };
   } catch (e) {
     return { ok: false, code: 'adapter-unavailable', reason: String(e) };

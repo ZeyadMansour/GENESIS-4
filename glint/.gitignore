@@ -7,3 +7,4 @@
 !tests/golden/**/*.png
 !docs/**/*.png
 tests/assets/*
+web/dist-lib/

@@ -1,6 +1,6 @@
 // Browser test of the public API: serves web/dist (run `npm run build` first), opens
 // api-test.html in headless Chromium with WebGPU and prints each check from src/api-test.ts.
-// Usage: node api-test.mjs
+// Usage: node api-test.mjs [api-test | adapters-test]
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
@@ -39,7 +39,7 @@ try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log(`  [pageerror] ${e.message}`));
   page.on('console', (m) => { if (m.type() === 'error') console.log(`  [console.error] ${m.text()}`); });
-  await page.goto(url + 'api-test.html');
+  await page.goto(url + (process.argv[2] ?? 'api-test') + '.html');
   const checks = await page.evaluate(() => window.glintApiTest);
   for (const c of checks) {
     console.log(`${c.ok ? 'ok  ' : 'FAIL'} ${c.name}${c.detail ? `  (${c.detail})` : ''}`);
