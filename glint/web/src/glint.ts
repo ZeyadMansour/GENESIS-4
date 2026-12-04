@@ -157,6 +157,11 @@ const MAX_SAMPLES_PER_FRAME = 16;
  * (export) and camera moves would then wait behind every queued sample.
  */
 const MAX_FRAMES_IN_FLIGHT = 2;
+/**
+ * If the in-flight count has not moved for this long, submit anyway. Guards against a browser
+ * whose onSubmittedWorkDone never resolves, which would otherwise stall rendering for good.
+ */
+const PACING_STALL_MS = 2000;
 const MODE_BITS = { quality: { full: 0, preview: 1, fast: 2 }, caustics: { off: 0, mnee: 32, guiding: 64, both: 96 }, denoise: { off: 0, fast: 128, neural: 256 } };
 
 let wasmReady: Promise<unknown> | null = null;
@@ -180,6 +185,7 @@ export class Glint {
   private listeners: Partial<Record<keyof Events, Set<(e: never) => void>>> = {};
   private startedAt = performance.now();
   private rate = { t: performance.now(), n: 0, sps: 0 };
+  private pacing = { inFlight: 0, since: performance.now() };
   private job: { opts: RenderOptions; resolve: (r: RenderResult) => void; t0: number } | null = null;
 
   private constructor(
@@ -444,7 +450,9 @@ export class Glint {
       if (this.engine.isLost()) return void this.recover();
       // Pace on GPU completion: skip this tick while the GPU is behind, and send less per frame.
       const inFlight = this.engine.framesInFlight;
-      if (inFlight >= MAX_FRAMES_IN_FLIGHT) {
+      const nowTick = performance.now();
+      if (inFlight !== this.pacing.inFlight) this.pacing = { inFlight, since: nowTick };
+      if (inFlight >= MAX_FRAMES_IN_FLIGHT && nowTick - this.pacing.since < PACING_STALL_MS) {
         this.samplesPerFrame = Math.max(1, this.samplesPerFrame >> 1);
         return;
       }

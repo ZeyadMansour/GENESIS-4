@@ -37,7 +37,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Fetch glTF sample assets
-        run: glint/tests/scripts/fetch_assets.sh
+        run: tests/scripts/fetch_assets.sh
       - name: Tests (GPU and asset tests required)
         env:
           GLINT_REQUIRE_GPU: "1"

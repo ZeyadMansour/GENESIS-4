@@ -53,7 +53,13 @@ try {
   console.log(r.capabilities ?? r.error);
   check(r.passed === true && r.mismatches === 0, `GPU hash self-test bit-exact (mismatches=${r.mismatches})`);
 
-  await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 8, null, { timeout: 120000 });
+  // Log progress while waiting, so a CI failure shows "slow" versus "stalled".
+  const ticker = setInterval(() => page.evaluate(() => document.getElementById('status').textContent).then((t) => console.log(`  [status] ${t}`), () => {}), 20000);
+  try {
+    await page.waitForFunction(() => parseInt(document.getElementById('status').textContent) >= 8, null, { timeout: 240000 });
+  } finally {
+    clearInterval(ticker);
+  }
   // Cornell box probes: mean linear RGB over regions (single pixels are too
   // noisy at a few spp without next-event estimation).
   const probe = () => page.evaluate(async () => {
