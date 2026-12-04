@@ -23,6 +23,14 @@
 // 1; found chains are MIS-weighted (power heuristic) between MNEE (solid-angle density
 // p_area / (dω1/dA_y)) and BSDF sampling (p_bsdf(ω1) · T, where T = (1 - R2)(1 - R3) is the
 // probability of the two transmission branches in glass_sample). Every chain is counted once.
+//
+// Inputs:  a shading point x1, a light point y and its normal, a sphere (centre, radius, index of
+//          refraction); `params.light_area` (common/trace.wgsl) for the ownership test.
+// Outputs: mnee_solve: up to MNEE_MAX_CHAINS in-plane angles of chains x1 -> sphere -> y;
+//          mnee_jacobian: dω1/dA_y of a chain; mnee_bsdf_weight: the BSDF-side MIS weight.
+// Invariants: pure functions (no bindings written); MNEE and BSDF sampling decide ownership with
+//          the same mnee_in_domain test on the same chain, so every chain is counted once.
+//          Checked against a dense f64 root count by tests/scripts/mnee_rootcheck.
 
 const MNEE_SAMPLES: u32 = 24u;
 const MNEE_REFINE: u32 = 20u;

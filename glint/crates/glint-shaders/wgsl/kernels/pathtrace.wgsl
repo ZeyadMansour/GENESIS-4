@@ -21,7 +21,8 @@
 // environment NEE (2, if map sampling runs), BSDF (3), Russian roulette (1).
 //
 // Inputs:  common/trace.wgsl bindings 0..5, 8..16 (see there); @6 accum (read-write);
-//          @7 emitters.
+//          @7 emitters; @17 ray_counts (GLINT_COUNT_RAYS builds); @18 guide (GLINT_GUIDING
+//          builds, common/guide.wgsl). MNEE (FLAG_MNEE) uses common/mnee.wgsl.
 // Outputs: accum[pixel] = (frame_index == 0 ? 0 : accum[pixel]) + (L, 1).
 // Invariants: each invocation writes only its own pixel; a dispatch covers at most one tile.
 // Sources: Veach & Guibas 1995 (MIS, power heuristic); Shirley et al. 1996 (area

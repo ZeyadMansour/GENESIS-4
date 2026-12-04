@@ -1,5 +1,17 @@
 # Changelog
 
+## M6 — Caustics research (2026-12-04)
+
+* Manifold NEE through glass spheres (`PathTracerOptions::mnee`, CLI `--mnee`, web mode bit 32):
+  planar root finding, exact ray-differential Jacobian, MIS with ownership decided on the chain
+  itself (MNEE_JAC_MAX = 2). 3.1–3.8× lower variance at equal time on `glass-water-caustic`
+  (software adapter), about 4.7–5.3× derived for an iPhone GPU; unbiased.
+* Path guiding (`PathTracerOptions::guiding`, CLI `--guiding`, web mode bit 64): unbiased, but no
+  gain on this scene (0.43–0.56× at equal time).
+* `GlintWeb.createBuiltin` and the phone benchmark page `web/bench.html`.
+* MNEE root check against a dense f64 ground truth (`tests/scripts/mnee_rootcheck`).
+* Write-ups in `docs/research/`; report in `docs/reports/M6.md`.
+
 ## M2 — Production foundation, first slice (partial, 2026-12-01)
 
 * Next-event estimation to area emitters, MIS with the power heuristic against

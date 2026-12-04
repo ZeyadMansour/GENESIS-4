@@ -21,6 +21,13 @@
 // kept in the image: learning costs no discarded samples.
 // The guide density mixes in GUIDE_EPS of the uniform density, and the path kernel mixes the
 // guide with the BSDF (GUIDE_ALPHA), so the combined density is positive wherever the BSDF is.
+//
+// Inputs:  @18 guide (read-write); world positions and directions from the path kernel.
+// Outputs: guide_sample / guide_pdf for the path kernel; guide_deposit writes this frame's
+//          deposits (GUIDE_A); guide_build (one invocation per cell, after the frame) writes
+//          GUIDE_E and GUIDE_T.
+// Invariants: during a frame GUIDE_E and GUIDE_T are read-only, so the sampled distribution is
+//          fixed within the frame; guide_pdf is the exact density of guide_sample.
 
 #ifdef GLINT_GUIDING
 @group(0) @binding(18) var<storage, read_write> guide: array<atomic<u32>>;

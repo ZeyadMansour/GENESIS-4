@@ -5,7 +5,7 @@
 //! glint selftest [--count N] [--seed S]
 //!                                  GPU hash kernel vs CPU, bit-exact
 //! glint render [--scene NAME] [--width W] [--height H] [--spp N] [--bounces N]
-//!              [--brute] [--tile T] [--out F.png] [--pfm F.pfm]
+//!              [--brute] [--tile T] [--mnee] [--guiding] [--out F.png] [--pfm F.pfm]
 //!                                  path trace a built-in scene
 //! glint compare TEST.pfm REF.pfm   RMSE, relMSE, PSNR, SSIM, mean RGB
 //! glint scene-dump NAME [--width W] [--height H] [--bounces N]
