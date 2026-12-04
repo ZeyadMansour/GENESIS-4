@@ -20,6 +20,7 @@ declare global {
 async function main() {
   const params = new URLSearchParams(location.search);
   const glint = await Glint.create(canvas, {
+    autoStart: false, // self-test first, then render (CI's software GPU is slow)
     bruteForce: params.has('brute'),
     builtin: params.get('scene') ?? undefined,
     mode: params.has('mode') ? Number(params.get('mode')) : undefined,
@@ -27,6 +28,7 @@ async function main() {
     onError: (e) => print(`error: ${e.message}`, 'err'),
     onRecovered: () => print('device lost → engine recovered'),
   });
+  glint.on('lost', () => print('device lost → recovering'));
   window.glint = glint;
   print(glint.capabilities);
   const st = await glint.selfTest();

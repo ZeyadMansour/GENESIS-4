@@ -36,7 +36,7 @@ const browser = await chromium.launch({
     '--enable-unsafe-webgpu',
     '--enable-features=Vulkan,WebGPUService',
     '--use-angle=vulkan',
-    '--enable-unsafe-swiftshader',
+    '--enable-unsafe-swiftshader', '--disable-gpu-watchdog',
     '--ignore-gpu-blocklist',
   ],
 });
@@ -46,6 +46,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1100, height: 1000 } });
   page.on('console', (m) => console.log(`  [console.${m.type()}] ${m.text()}`));
   page.on('pageerror', (e) => console.log(`  [pageerror] ${e.message}`));
+  page.on('crash', () => console.log('  [page crashed]'));
   await page.goto(url);
   const hasGpu = await page.evaluate(() => 'gpu' in navigator && navigator.gpu.requestAdapter().then((a) => !!a));
   check(hasGpu, 'navigator.gpu adapter available');

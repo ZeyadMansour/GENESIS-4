@@ -30,7 +30,7 @@ const browser = await chromium.launch({
     '--enable-unsafe-webgpu',
     '--enable-features=Vulkan,WebGPUService',
     '--use-angle=vulkan',
-    '--enable-unsafe-swiftshader',
+    '--enable-unsafe-swiftshader', '--disable-gpu-watchdog',
     '--ignore-gpu-blocklist',
   ],
 });
