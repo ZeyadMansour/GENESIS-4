@@ -88,7 +88,11 @@ try {
   check(after.red[0] > 2 * after.red[1] && after.light[0] > 5 && after.samples >= 4, `rendering resumed after device loss (${after.samples} spp)`);
 
   const shot = process.argv.indexOf('--screenshot');
-  if (shot > 0) await page.screenshot({ path: process.argv[shot + 1], fullPage: true });
+  if (shot > 0) {
+    // Pause rendering first: a busy software GPU starves the screenshot's stability waits.
+    await page.evaluate(() => window.glint.stop());
+    await page.screenshot({ path: process.argv[shot + 1], fullPage: true, timeout: 120000 });
+  }
 } catch (e) {
   check(false, e.message);
 } finally {

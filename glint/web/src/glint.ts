@@ -162,6 +162,9 @@ const MAX_FRAMES_IN_FLIGHT = 2;
  * whose onSubmittedWorkDone never resolves, which would otherwise stall rendering for good.
  */
 const PACING_STALL_MS = 2000;
+
+/** How long device-loss recovery waits for a new GPU device before reporting an error. */
+const RECOVER_TIMEOUT_MS = 300000; // generous: a software GPU can take minutes to build the pipelines
 const MODE_BITS = { quality: { full: 0, preview: 1, fast: 2 }, caustics: { off: 0, mnee: 32, guiding: 64, both: 96 }, denoise: { off: 0, fast: 128, neural: 256 } };
 
 let wasmReady: Promise<unknown> | null = null;
@@ -614,7 +617,17 @@ export class Glint {
     this.emit('lost', undefined);
     try {
       this.engine.free();
-      this.engine = await Glint.makeEngine(this.canvas, this.source, this.opts);
+      // A browser that cannot hand out a new device can leave the request pending for good;
+      // report that as an error instead of waiting silently.
+      let timer = 0;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error(`no new GPU device after ${RECOVER_TIMEOUT_MS / 1000} s`)), RECOVER_TIMEOUT_MS);
+      });
+      try {
+        this.engine = await Promise.race([Glint.makeEngine(this.canvas, this.source, this.opts), timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
       this.applyState(true);
       if (cam) this.setCamera(cam);
       this.emit('recovered', undefined);
