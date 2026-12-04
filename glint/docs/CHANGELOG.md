@@ -10,7 +10,9 @@
 * Three.js and Babylon.js adapters; library build (`dist-lib`) usable without a bundler.
 * Gallery demo app and docs site (`docs/guide/`, rendered into `dist/docs/`).
 * Browser tests for the API (28), adapters (9), gallery (9) and quickstart (3), added to CI.
-  See `docs/reports/M7.md`.
+* CI green again (native and web): Rust 1.100 clippy fixes, asset script path, and a Vulkan
+  driver for Chromium in the web job. Device-loss recovery reports an error after 5 minutes
+  without a new device. See `docs/reports/M7.md`.
 
 ## M6 — Caustics research (2026-12-04)
 
