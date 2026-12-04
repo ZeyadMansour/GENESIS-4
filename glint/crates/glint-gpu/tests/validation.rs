@@ -1480,3 +1480,41 @@ fn ray_counter_matches_hand_count() {
     eprintln!("rays counted {counted}, expected {}", 2 * 16 * 16 * 8);
     assert_eq!(counted, 2 * 16 * 16 * 8);
 }
+
+/// Runtime controls used by the browser API (M7): moving the camera, changing the bounce limit
+/// or the environment must give exactly the image of a tracer built with those values, and must
+/// restart accumulation.
+#[test]
+fn runtime_controls_match_a_fresh_tracer() {
+    let Some(ctx) = ctx() else { return };
+    let base = Scene::cornell_box();
+    let mut moved = base.clone();
+    moved.camera.origin = [0.1, 0.55, 2.2];
+    moved.camera.target = [0.0, 0.45, 0.0];
+    moved.camera.vfov_deg = 45.0;
+    moved.environment = [0.2, 0.3, 0.4];
+    let size = (48, 40, 9);
+    let opts = PathTracerOptions {
+        max_bounces: 3,
+        ..Default::default()
+    };
+    let want = render(&ctx, &moved, size, 4, opts);
+
+    let settings = RenderSettings {
+        width: size.0,
+        height: size.1,
+        seed: size.2,
+    };
+    let mut pt =
+        pollster::block_on(PathTracer::new(&ctx, &base, settings, Default::default())).unwrap();
+    pt.render_samples(&ctx, 3);
+    pt.set_camera(&ctx, moved.camera);
+    assert_eq!(pt.samples(), 0, "set_camera must restart accumulation");
+    pt.set_max_bounces(3);
+    pt.set_environment(moved.environment);
+    pt.render_samples(&ctx, 4);
+    let got = pollster::block_on(pt.read_image(&ctx)).unwrap();
+    assert!(ctx.take_errors().is_empty());
+    assert_eq!(pt.camera(), moved.camera);
+    assert_eq!(got, want, "runtime controls must equal a fresh tracer");
+}

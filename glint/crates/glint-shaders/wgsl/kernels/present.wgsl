@@ -1,10 +1,11 @@
 // kernels/present.wgsl
 // Resolve + present: fullscreen triangle that reads the accumulation buffer,
 // divides by the sample count, applies an optional tone map and encodes for display.
-// Inputs:  @binding(0) FrameUniforms, @binding(1) accum (read-only)
+// Inputs:  @binding(0) FrameUniforms, @binding(1) accum (read-only),
+//          @binding(2) PresentParams (exposure scale; aces = 1 for the ACES filmic curve
+//          (Narkowicz 2015), else clamp). Runtime values, so display changes need no recompile.
 // Outputs: colour attachment. Defines:
 //   OUTPUT_LINEAR_TO_SRGB  apply the sRGB OETF (UNORM targets; *-srgb targets encode in hardware)
-//   TONEMAP_ACES           ACES filmic curve (Narkowicz 2015) instead of clamping
 // Invariant: never writes the accumulation buffer (ground truth stays clean).
 
 #include "common/frame.wgsl"
@@ -12,6 +13,14 @@
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
 @group(0) @binding(1) var<storage, read> accum: array<vec4<f32>>;
+
+struct PresentParams {
+    exposure: f32,
+    aces: u32,
+    _p0: u32,
+    _p1: u32,
+}
+@group(0) @binding(2) var<uniform> display: PresentParams;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -39,12 +48,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = min(vec2<u32>(in.uv * vec2<f32>(f32(frame.width), f32(frame.height))),
                  vec2<u32>(frame.width - 1u, frame.height - 1u));
     let acc = accum[px.y * frame.width + px.x];
-    var rgb = max(acc.rgb / max(acc.a, 1.0), vec3<f32>(0.0));
-#ifdef TONEMAP_ACES
-    rgb = clamp(vec3<f32>(aces_fit(rgb.r), aces_fit(rgb.g), aces_fit(rgb.b)), vec3<f32>(0.0), vec3<f32>(1.0));
-#else
+    var rgb = max(acc.rgb / max(acc.a, 1.0), vec3<f32>(0.0)) * display.exposure;
+    if (display.aces == 1u) {
+        rgb = vec3<f32>(aces_fit(rgb.r), aces_fit(rgb.g), aces_fit(rgb.b));
+    }
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-#endif
 #ifdef OUTPUT_LINEAR_TO_SRGB
     rgb = linear_to_srgb(rgb);
 #endif

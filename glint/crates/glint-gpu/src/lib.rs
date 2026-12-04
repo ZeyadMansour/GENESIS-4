@@ -28,5 +28,5 @@ pub mod wavefront;
 pub use caps::Capabilities;
 pub use context::{ContextOptions, GpuContext};
 pub use error::GpuError;
-pub use pathtracer::{PathTracer, PathTracerOptions};
+pub use pathtracer::{DisplaySettings, PathTracer, PathTracerOptions};
 pub use wgpu;

@@ -10,7 +10,7 @@
 //! optional present pass reads it (ground truth is never modified).
 
 use glint_core::{
-    CameraUniforms, FrameUniforms, PathParams, RenderSettings, Scene,
+    Camera, CameraUniforms, FrameUniforms, PathParams, RenderSettings, Scene,
     settings::{DEFAULT_MAX_BOUNCES, DEFAULT_RR_START_BOUNCE, DEFAULT_TILE_SIZE_PX},
 };
 use wgpu::util::DeviceExt;
@@ -204,7 +204,41 @@ pub struct PathTracer {
     guide: Option<(wgpu::Buffer, wgpu::ComputePipeline)>,
     bind_group: wgpu::BindGroup,
     present: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
+    /// Display parameters read by the present pass (exposure, tone map).
+    present_params: Option<wgpu::Buffer>,
     wavefront: Option<crate::wavefront::Wavefront>,
+    /// Camera currently uploaded (shared by the megakernel and wavefront bind groups).
+    camera: Camera,
+    camera_buf: wgpu::Buffer,
+}
+
+/// Display settings for the present pass. They change only how the accumulated image is shown,
+/// never the accumulation itself, so changing them does not restart sampling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DisplaySettings {
+    /// Linear scale applied before tone mapping (2^stops).
+    pub exposure: f32,
+    /// ACES filmic curve (Narkowicz 2015) instead of clamping.
+    pub aces: bool,
+}
+
+/// Uniform layout of `PresentParams` in kernels/present.wgsl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PresentParams {
+    exposure: f32,
+    aces: u32,
+    _p: [u32; 2],
+}
+
+impl PresentParams {
+    fn new(d: DisplaySettings) -> Self {
+        Self {
+            exposure: d.exposure,
+            aces: d.aces as u32,
+            _p: [0; 2],
+        }
+    }
 }
 
 /// Storage buffer from a slice; an empty slice becomes one zeroed element
@@ -389,7 +423,7 @@ impl PathTracer {
         let camera_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("camera"),
             contents: bytemuck::bytes_of(&camera),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let nodes = storage(device, "bvh-nodes", &gpu.nodes);
         let tris = storage(device, "triangles", &gpu.triangles);
@@ -761,12 +795,17 @@ impl PathTracer {
             None
         };
 
-        let present = match opts.present_format {
-            None => None,
-            Some(format) => Some(
-                Self::build_present(ctx, &defines, format, &settings, &accum, opts.present_aces)
-                    .await?,
-            ),
+        let (present, present_params) = match opts.present_format {
+            None => (None, None),
+            Some(format) => {
+                let display = DisplaySettings {
+                    exposure: 1.0,
+                    aces: opts.present_aces,
+                };
+                let (pipe, bg, buf) =
+                    Self::build_present(ctx, &defines, format, &settings, &accum, display).await?;
+                (Some((pipe, bg)), Some(buf))
+            }
         };
 
         let neural = if opts.denoise_neural {
@@ -839,7 +878,10 @@ impl PathTracer {
             guide,
             bind_group,
             present,
+            present_params,
             wavefront,
+            camera: scene.camera,
+            camera_buf,
         })
     }
 
@@ -849,12 +891,9 @@ impl PathTracer {
         format: wgpu::TextureFormat,
         settings: &RenderSettings,
         accum: &wgpu::Buffer,
-        aces: bool,
-    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), GpuError> {
+        display: DisplaySettings,
+    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Buffer), GpuError> {
         let mut d = defines.clone();
-        if aces {
-            d.flag("TONEMAP_ACES");
-        }
         if !format.is_srgb() {
             d.flag("OUTPUT_LINEAR_TO_SRGB");
         }
@@ -891,6 +930,13 @@ impl PathTracer {
                 contents: bytemuck::bytes_of(&FrameUniforms::new(settings, 0)),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        let params = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("present-params"),
+                contents: bytemuck::bytes_of(&PresentParams::new(display)),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present-bg"),
             layout: &pipeline.get_bind_group_layout(0),
@@ -903,9 +949,52 @@ impl PathTracer {
                     binding: 1,
                     resource: accum.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
             ],
         });
-        Ok((pipeline, bg))
+        Ok((pipeline, bg, params))
+    }
+
+    /// Camera in use.
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    /// Move the camera and restart accumulation. The aspect ratio stays the image's.
+    pub fn set_camera(&mut self, ctx: &GpuContext, camera: Camera) {
+        let aspect = self.settings.width as f32 / self.settings.height as f32;
+        ctx.queue.write_buffer(
+            &self.camera_buf,
+            0,
+            bytemuck::bytes_of(&camera.uniforms(aspect)),
+        );
+        self.camera = camera;
+        self.reset();
+    }
+
+    /// Change the bounce limit and restart accumulation.
+    pub fn set_max_bounces(&mut self, n: u32) {
+        self.base_params.max_bounces = n.max(1);
+        self.opts.max_bounces = n.max(1);
+        self.reset();
+    }
+
+    /// Change the constant environment radiance and restart accumulation. With an environment
+    /// map, this tints nothing: the map is used instead.
+    pub fn set_environment(&mut self, rgb: [f32; 3]) {
+        self.base_params.env = rgb;
+        self.reset();
+    }
+
+    /// Change how the image is displayed (no restart; the accumulation is untouched).
+    pub fn set_display(&self, ctx: &GpuContext, display: DisplaySettings) {
+        if let Some(buf) = &self.present_params {
+            ctx.queue
+                .write_buffer(buf, 0, bytemuck::bytes_of(&PresentParams::new(display)));
+        }
     }
 
     /// Samples accumulated so far.
