@@ -100,16 +100,25 @@ jobs:
           npm ci
           npm run wasm:release
           npm run build
+          npm run build:lib
       - name: Browser smoke test (headless Chromium, WebGPU via SwiftShader)
         working-directory: glint/web
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
           node smoke-test.mjs --screenshot smoke.png
+      - name: Public API, quickstart, gallery and adapter tests (headless Chromium)
+        working-directory: glint/web
+        run: |
+          node api-test.mjs
+          node examples-test.mjs
+          node gallery-test.mjs
+          node api-test.mjs adapters-test
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: web-dist
           path: |
             glint/web/dist
+            glint/web/dist-lib
             glint/web/smoke.png

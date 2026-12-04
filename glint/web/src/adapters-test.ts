@@ -13,7 +13,7 @@ const mean = (d: Float32Array, c: number) => { let s = 0, n = 0; for (let i = c;
 
 async function run(): Promise<Check[]> {
   const out: Check[] = [];
-  const check = (name: string, ok: boolean, detail = '') => out.push({ name, ok, detail });
+  const check = (name: string, ok: boolean, detail = '') => { out.push({ name, ok, detail }); console.log(`check: ${name}`); };
 
   // ---- Three.js: a red box on a grey floor, camera looking at it.
   const scene = new THREE.Scene();

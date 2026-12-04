@@ -151,6 +151,12 @@ export interface SelfTestResult {
 const DEFAULT_SEED = 0x6c696e74;
 const DEFAULT_FRAME_BUDGET_MS = 8;
 const MAX_SAMPLES_PER_FRAME = 16;
+/**
+ * Frames the GPU may still be working on before the loop submits another. WebGPU submissions
+ * return at once, so without this bound a slow GPU accumulates an unbounded backlog: readbacks
+ * (export) and camera moves would then wait behind every queued sample.
+ */
+const MAX_FRAMES_IN_FLIGHT = 2;
 const MODE_BITS = { quality: { full: 0, preview: 1, fast: 2 }, caustics: { off: 0, mnee: 32, guiding: 64, both: 96 }, denoise: { off: 0, fast: 128, neural: 256 } };
 
 let wasmReady: Promise<unknown> | null = null;
@@ -180,7 +186,7 @@ export class Glint {
     private readonly canvas: HTMLCanvasElement,
     engine: GlintWeb,
     source: Source,
-    private readonly opts: GlintOptions,
+    private opts: GlintOptions,
   ) {
     this.engine = engine;
     this.source = source;
@@ -203,7 +209,7 @@ export class Glint {
     if (!(canvas instanceof HTMLCanvasElement)) {
       throw new GlintError('invalid-argument', 'Glint.create needs an HTMLCanvasElement as its first argument.');
     }
-    if (typeof navigator === 'undefined' || !('gpu' in navigator)) throw new WebGpuUnavailableError();
+    if (typeof navigator === 'undefined' || !(navigator as Navigator & { gpu?: unknown }).gpu) throw new WebGpuUnavailableError();
     wasmReady ??= init();
     await wasmReady;
     let source: Source = { kind: 'default' };
@@ -312,6 +318,17 @@ export class Glint {
     if (this.maxBounces !== undefined) this.engine.setMaxBounces(this.maxBounces);
     if (this.environment) this.engine.setEnvironment(...this.environment);
     this.restarted();
+  }
+
+  /**
+   * Change quality, caustics or denoise after creation. These choose which GPU program runs, so
+   * the renderer is rebuilt (about a second); scene, camera and settings are kept and accumulation
+   * restarts.
+   */
+  async reconfigure(patch: Pick<GlintOptions, 'quality' | 'caustics' | 'denoise'>): Promise<void> {
+    this.assertLive();
+    this.opts = { ...this.opts, ...patch, mode: undefined, preview: undefined };
+    await this.replaceSource(this.source, true);
   }
 
   /** Change the image size (e.g. after the canvas was resized by CSS). Keeps camera and settings. */
@@ -425,6 +442,12 @@ export class Glint {
     const tick = () => {
       this.raf = requestAnimationFrame(tick);
       if (this.engine.isLost()) return void this.recover();
+      // Pace on GPU completion: skip this tick while the GPU is behind, and send less per frame.
+      const inFlight = this.engine.framesInFlight;
+      if (inFlight >= MAX_FRAMES_IN_FLIGHT) {
+        this.samplesPerFrame = Math.max(1, this.samplesPerFrame >> 1);
+        return;
+      }
       const t0 = performance.now();
       let samples: number;
       try {
@@ -439,7 +462,9 @@ export class Glint {
       }
       const now = performance.now();
       const dt = now - t0;
-      if (dt < budget * 0.5) this.samplesPerFrame = Math.min(this.samplesPerFrame * 2, MAX_SAMPLES_PER_FRAME);
+      // Grow only while the GPU was idle (it finished everything before this frame) and the CPU
+      // side stays within budget; shrink when submission alone takes longer than the budget.
+      if (inFlight === 0 && dt < budget * 0.5) this.samplesPerFrame = Math.min(this.samplesPerFrame * 2, MAX_SAMPLES_PER_FRAME);
       else if (dt > budget) this.samplesPerFrame = Math.max(1, this.samplesPerFrame >> 1);
       if (now - this.rate.t > 500) {
         this.rate.sps = ((samples - this.rate.n) * 1000) / (now - this.rate.t);

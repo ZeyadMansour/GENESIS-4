@@ -38,7 +38,7 @@ let failed = false;
 try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log(`  [pageerror] ${e.message}`));
-  page.on('console', (m) => { if (m.type() === 'error') console.log(`  [console.error] ${m.text()}`); });
+  page.on('console', (m) => { if (m.type() === 'error' || process.env.GLINT_TEST_CONSOLE) console.log(`  [console.${m.type()}] ${m.text()}`); });
   await page.goto(url + (process.argv[2] ?? 'api-test') + '.html');
   const checks = await page.evaluate(() => window.glintApiTest);
   for (const c of checks) {

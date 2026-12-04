@@ -4,12 +4,14 @@ A browser-native, physically based, progressive **path tracer** built on
 **WebGPU**. Rust core (compiled natively and to WASM), WGSL shaders and a thin
 TypeScript API.
 
-> Status: **M2 — first slice** (NEE + MIS, GGX BSDF, glTF import, ACES). M2 is not
-> complete: see [`docs/reports/M2.md`](docs/reports/M2.md) for what remains.
-> Previously: **M1 — Minimal path tracer** complete. A progressive, BVH-accelerated
-> diffuse path tracer renders the Cornell box on native and in the browser and
-> agrees with Mitsuba 3 (see [`docs/validation.md`](docs/validation.md)).
-> Reports: [`M0`](docs/reports/M0.md), [`M1`](docs/reports/M1.md). Next: M2.
+> Status: **M7 — Product polish** in progress: public TypeScript API, Three.js and Babylon.js
+> adapters, a gallery demo and a docs site are done; see [`docs/reports/M7.md`](docs/reports/M7.md).
+> Milestone reports: [`docs/reports/`](docs/reports/); history: [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
+
+**Integrating Glint into a page:** start with the [quickstart](docs/guide/quickstart.md), then the
+[API reference](docs/guide/api.md), [adapters](docs/guide/adapters.md) and
+[errors](docs/guide/errors.md). `npm run build` in `web/` also renders these as a docs site
+(`dist/docs/`) next to the gallery (`dist/gallery.html`).
 
 ## Layout
 
@@ -52,19 +54,21 @@ npm run wasm          # or wasm:release
 npm run dev           # http://localhost:5173
 ```
 
-## Using the API (M0 surface)
+## Using the API
 
 ```ts
-import { Glint } from './glint';
-const glint = await Glint.create(canvas, { onProgress: ({ samples }) => {} });
-console.log(glint.capabilities);
-await glint.selfTest();      // { passed, mismatches, ms, ... }
-glint.start();               // time-budgeted progressive loop
-glint.reset(); glint.stop(); glint.dispose();
+import { Glint } from '@glint/web';          // or '/vendor/glint/glint.js' (see the quickstart)
+const glint = await Glint.create(canvas);
+await glint.loadScene('model.glb', { environment: 0.8 });
+glint.camera.orbit({ yaw: 30, pitch: 15, distance: 4 });
+glint.camera.controls(canvas);
+await glint.render({ targetSamples: 512 });
+const png = await glint.export('png');       // or 'png16', 'exr'
+glint.dispose();
 ```
 
-Device loss is recovered automatically (the engine rebuilds on the same
-canvas). `loadScene`, `setEnvironment`, camera and export arrive in M2–M7.
+Full reference: [`docs/guide/api.md`](docs/guide/api.md). Browser tests: `npm run test:api`,
+`test:examples`, `test:gallery`, `test:adapters` (after `npm run build` and `build:lib`).
 
 ## Licence
 

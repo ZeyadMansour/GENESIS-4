@@ -31,6 +31,10 @@ mod web {
         surface: glint_gpu::wgpu::Surface<'static>,
         config: glint_gpu::wgpu::SurfaceConfiguration,
         renderer: PathTracer,
+        /// Frames submitted by `frame()`, and frames the GPU has finished (counted from
+        /// `onSubmittedWorkDone`). The difference is the GPU backlog the render loop paces on.
+        submitted: u32,
+        completed: std::sync::Arc<std::sync::atomic::AtomicU32>,
     }
 
     fn js_err(e: impl std::fmt::Display) -> JsError {
@@ -349,6 +353,8 @@ mod web {
                 surface,
                 config,
                 renderer,
+                submitted: 0,
+                completed: Default::default(),
             })
         }
 
@@ -379,6 +385,11 @@ mod web {
             self.ctx.check_alive().map_err(js_err)?;
             // Each tile of each sample is its own submission (watchdog safety).
             self.renderer.render_samples(&self.ctx, samples);
+            self.submitted = self.submitted.wrapping_add(1);
+            let done = self.completed.clone();
+            self.ctx.queue.on_submitted_work_done(move || {
+                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
             let frame = match self.surface.get_current_texture() {
                 T::Success(t) | T::Suboptimal(t) => t,
                 T::Outdated | T::Lost => {
@@ -591,6 +602,15 @@ mod web {
                 self.renderer.denoised(&self.ctx).await
             };
             r.map_err(js_err)
+        }
+
+        /// Frames submitted by `frame()` that the GPU has not finished yet. The render loop
+        /// submits only when this is small, so the GPU queue (and the latency of readbacks and
+        /// camera moves) stays bounded on slow GPUs.
+        #[wasm_bindgen(getter, js_name = framesInFlight)]
+        pub fn frames_in_flight(&self) -> u32 {
+            self.submitted
+                .wrapping_sub(self.completed.load(std::sync::atomic::Ordering::Relaxed))
         }
 
         /// Samples accumulated so far.

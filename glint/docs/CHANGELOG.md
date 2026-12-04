@@ -1,5 +1,17 @@
 # Changelog
 
+## M7 — Product polish (in progress, 2026-12-04)
+
+* Public TypeScript API: scene loading (URL, files, .glb bytes, material hook), camera and
+  pointer controls, lighting and render settings, display settings without restart, stop
+  conditions, PNG / 16-bit PNG / EXR export, resize, reconfigure, events, typed `GlintError`s.
+* Engine: runtime camera, bounce limit and environment; exposure and tone map in the present
+  pass; render loop paced on GPU completion (at most two frames in flight).
+* Three.js and Babylon.js adapters; library build (`dist-lib`) usable without a bundler.
+* Gallery demo app and docs site (`docs/guide/`, rendered into `dist/docs/`).
+* Browser tests for the API (28), adapters (9), gallery (9) and quickstart (3), added to CI.
+  See `docs/reports/M7.md`.
+
 ## M6 — Caustics research (2026-12-04)
 
 * Manifold NEE through glass spheres (`PathTracerOptions::mnee`, CLI `--mnee`, web mode bit 32):

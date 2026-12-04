@@ -71,7 +71,7 @@ export function toGlintError(e: unknown, fallback: GlintErrorCode = 'internal', 
  * a reason a page can show as is.
  */
 export async function checkSupport(): Promise<{ ok: true; adapter: string } | { ok: false; code: GlintErrorCode; reason: string }> {
-  if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
+  if (typeof navigator === 'undefined' || !(navigator as Navigator & { gpu?: unknown }).gpu) {
     const e = new WebGpuUnavailableError();
     return { ok: false, code: e.code, reason: e.message };
   }
