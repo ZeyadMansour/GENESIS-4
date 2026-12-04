@@ -4,9 +4,10 @@
 #   Damaged Helmet (CC-BY 4.0, theblueturtle_) and Sponza (CC-BY 4.0 / CC0 textures,
 #   Crytek/Frank Meinl), see each folder's LICENSE.md upstream.
 set -euo pipefail
+# tests/assets/ is git-ignored, so a fresh checkout does not have it: create it first.
+mkdir -p "$(dirname "$0")/../assets"
 ROOT="$(cd "$(dirname "$0")/../assets" && pwd)"
 BASE=https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models
-mkdir -p "$ROOT"
 cd "$ROOT"
 curl -fL -o DamagedHelmet.glb "$BASE/DamagedHelmet/glTF-Binary/DamagedHelmet.glb"
 echo "fetched $ROOT/DamagedHelmet.glb"
