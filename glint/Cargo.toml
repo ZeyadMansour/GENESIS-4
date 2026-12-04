@@ -23,13 +23,11 @@ glint-core = { path = "crates/glint-core" }
 glint-gpu = { path = "crates/glint-gpu" }
 glint-shaders = { path = "crates/glint-shaders" }
 glint-spectral = { path = "crates/glint-spectral" }
-glint-denoise = { path = "crates/glint-denoise" }
 glint-io = { path = "crates/glint-io" }
 
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu", "vulkan", "metal", "dx12"] }
 futures-channel = "0.3.34"
 naga = { version = "30.0.2", features = ["wgsl-in"] }
-glam = { version = "0.34.3", features = ["bytemuck"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 log = "0.4"
 thiserror = "2"

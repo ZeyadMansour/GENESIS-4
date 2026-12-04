@@ -125,7 +125,12 @@ pub fn owen_scramble(x: u32, seed: u32) -> u32 {
 pub fn to_vec4(table: &[[u32; BITS]]) -> Vec<[u32; 4]> {
     table
         .iter()
-        .flat_map(|row| row.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]))
+        .flat_map(|row| {
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| [c[0], c[1], c[2], c[3]])
+        })
         .collect()
 }
 

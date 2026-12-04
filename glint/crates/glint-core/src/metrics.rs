@@ -52,7 +52,9 @@ pub fn ssim(test: &[f32], reference: &[f32], width: usize, height: usize, peak: 
     assert_eq!(test.len(), width * height * 3);
     assert_eq!(reference.len(), test.len());
     let luma = |img: &[f32]| -> Vec<f64> {
-        img.chunks_exact(3)
+        img.as_chunks::<3>()
+            .0
+            .iter()
             .map(|p| {
                 let c = |v: f32| (v as f64).clamp(0.0, peak);
                 0.2126 * c(p[0]) + 0.7152 * c(p[1]) + 0.0722 * c(p[2])
@@ -93,7 +95,7 @@ pub fn ssim(test: &[f32], reference: &[f32], width: usize, height: usize, peak: 
 /// Mean over the image of each channel: `[r, g, b]`.
 pub fn mean_rgb(img: &[f32]) -> [f64; 3] {
     let mut s = [0.0f64; 3];
-    for p in img.chunks_exact(3) {
+    for p in img.as_chunks::<3>().0.iter() {
         for c in 0..3 {
             s[c] += p[c] as f64;
         }

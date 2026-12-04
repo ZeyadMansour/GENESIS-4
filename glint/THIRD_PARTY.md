@@ -45,7 +45,6 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 | futures-core | 0.3.34 | MIT OR Apache-2.0 |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
-| glam | 0.34.3 | MIT OR Apache-2.0 |
 | gltf | 1.4.1 | MIT OR Apache-2.0 |
 | gltf-derive | 1.4.1 | MIT OR Apache-2.0 |
 | gltf-json | 1.4.1 | MIT OR Apache-2.0 |
@@ -147,3 +146,5 @@ All dependencies are permissively licensed (allow-list: 0BSD, Apache-2.0, BSD-2-
 |---|---|
 | mitsuba (reference renderer) | BSD-3-Clause |
 | numpy | BSD-3-Clause |
+| flip-evaluator (NVIDIA FLIP, perceptual metric) | BSD-3-Clause |
+| pillow (PNG output of tooling) | MIT-CMU |

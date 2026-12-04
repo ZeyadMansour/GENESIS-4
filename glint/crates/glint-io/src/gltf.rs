@@ -102,11 +102,15 @@ fn to_texture(img: &gltf::image::Data) -> Option<Vec<u8>> {
     let rgba: Vec<u8> = match img.format {
         Format::R8 => px.iter().flat_map(|&r| [r, r, r, 255]).collect(),
         Format::R8G8 => px
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], c[1]])
             .collect(),
         Format::R8G8B8 => px
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         Format::R8G8B8A8 => px.clone(),
@@ -314,7 +318,7 @@ fn build(
                 }
             };
 
-            for tri in idx.chunks_exact(3) {
+            for tri in idx.as_chunks::<3>().0.iter() {
                 let corners = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
                 let mut v = corners.map(|i| pos[i]);
                 let mut n = normals.as_ref().map(|ns| corners.map(|i| ns[i]));

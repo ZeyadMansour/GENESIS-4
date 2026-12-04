@@ -404,7 +404,9 @@ async fn run(cmd: &str, args: &Args) -> Result<bool, String> {
             if let Some(path) = args.opt("--out") {
                 let exposure: f32 = args.get("--exposure", 1.0)?;
                 let accum: Vec<[f32; 4]> = img
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|p| [p[0] * exposure, p[1] * exposure, p[2] * exposure, 1.0])
                     .collect();
                 let rgba = glint_io::resolve_accum_to_srgb8_with(&accum, tonemap);

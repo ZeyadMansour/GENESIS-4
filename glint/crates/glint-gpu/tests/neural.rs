@@ -59,8 +59,10 @@ fn read_testvec(bytes: &[u8]) -> (u32, u32, u32, Vec<f32>, Vec<f32>) {
     let n_in = (w * h * channels) as usize;
     let n_out = (w * h * 3) as usize;
     let floats: Vec<f32> = bytes[data..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect();
     assert_eq!(floats.len(), n_in + n_out, "test vector size mismatch");
     (

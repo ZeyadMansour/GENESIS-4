@@ -167,7 +167,9 @@ fn bvh_traversal_equals_brute_force_on_triangle_soup() {
     );
     // The soup must actually be visible (not an all-background image).
     let covered = bvh
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter(|p| (p[0] - 1.0).abs() > 1e-3)
         .count();
     assert!(covered > 96 * 96 / 4, "soup covers only {covered} pixels");
@@ -559,7 +561,7 @@ fn mip_maps_suppress_checkerboard_aliasing() {
         uv: Some([uv[0], uv[2], uv[3]]),
     });
     let std_of = |img: &[f32]| {
-        let vals: Vec<f64> = img.chunks_exact(3).map(|p| p[0] as f64).collect();
+        let vals: Vec<f64> = img.as_chunks::<3>().0.iter().map(|p| p[0] as f64).collect();
         let mean = vals.iter().sum::<f64>() / vals.len() as f64;
         (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64).sqrt()
     };
@@ -826,7 +828,12 @@ fn hundred_thousand_instances_build_and_render() {
         side * side + 1,
         "instance count in the aux header"
     );
-    let lit = img.chunks_exact(3).filter(|p| p[2] > 0.01).count();
+    let lit = img
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|p| p[2] > 0.01)
+        .count();
     assert!(lit > 0, "some instanced geometry must be visible");
 }
 
@@ -1114,7 +1121,7 @@ fn dispersion_makes_colour_fringes() {
         );
         let n = (img.len() / 3) as f64;
         let mut acc = 0.0f64;
-        for p in img.chunks_exact(3) {
+        for p in img.as_chunks::<3>().0.iter() {
             acc += (p[0] - p[2]).abs() as f64;
         }
         acc / n

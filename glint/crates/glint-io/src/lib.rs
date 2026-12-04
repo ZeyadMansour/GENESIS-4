@@ -187,7 +187,9 @@ pub fn read_pfm(path: impl AsRef<std::path::Path>) -> Result<(u32, u32, Vec<f32>
         .get(pos..pos + n * 4)
         .ok_or_else(|| bad("truncated pixel data"))?;
     let flat: Vec<f32> = body
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let mut rgb = Vec::with_capacity(n);

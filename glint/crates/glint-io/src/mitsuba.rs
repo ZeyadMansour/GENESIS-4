@@ -45,7 +45,9 @@ pub fn export(
         let factor = mat.albedo;
         let src = &scene.base_textures[tex as usize];
         let scaled: Vec<u8> = src
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| {
                 let mut out = [0u8, 0, 0, px[3]];
                 for c in 0..3 {
