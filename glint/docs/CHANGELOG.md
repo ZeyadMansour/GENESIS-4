@@ -12,6 +12,37 @@
 * MNEE root check against a dense f64 ground truth (`tests/scripts/mnee_rootcheck`).
 * Write-ups in `docs/research/`; report in `docs/reports/M6.md`.
 
+## M5 — Denoising (2026-12-02)
+
+* AOV pass (`aov.wgsl`): albedo, normal and depth guides for the denoisers.
+* À-trous fallback denoiser (5 edge-aware steps, after Dammertz 2010 / SVGF): the default.
+* Neural denoiser v3 (dilated residual FCN, 40,771 parameters) in WebGPU compute, opt-in via
+  `PathTracerOptions::denoise_neural`. It beats the fallback on PSNR and SSIM on almost every
+  held-out scene, but not on FLIP on every clean scene, so it stays opt-in.
+* Experiments v4–v8 (edge-aware loss, guides through glass, two guide sets, more scenes, longer
+  schedule) measured and not adopted.
+* Not yet: phone timing of the neural denoiser. See `docs/reports/M5.md`.
+
+## M4 — Performance (partial, 2026-12-02)
+
+* `glint render --json` benchmark output and a device throughput table (`docs/benchmarks.md`).
+* GPU ray counter (`--count-rays`, exact counts): 100.5 M rays/s on an iPhone GPU (Sponza).
+* 512 px tiles: 1.55× faster than the M2 configuration on the iPhone, image bit-exact.
+* Wide BVH (two layouts) and 16-byte quantised nodes measured on the iPhone and reverted:
+  traversal cost is node visits, not triangle tests.
+* Not met: rays/sec on three GPU classes (one real GPU available). Material sorting and f16 /
+  subgroup paths not done. See `docs/reports/M4.md`.
+
+## M3 — Spectral (2026-12-01)
+
+* Spectral CPU reference: CIE 1931 matching (Wyman 2013), hero-wavelength sampling (Wilkie 2014),
+  sigmoid RGB uplift (Jakob & Hanika 2019), Cauchy dispersion, smooth dielectric transmission.
+* GPU `--spectral` mode with 4 hero wavelengths, in the megakernel and the wavefront kernel,
+  textured materials included.
+* Validation: furnace 0.9995, uplift worst error 1e-5, spectral vs RGB within 0.1%, prism
+  dispersion against Snell's law (Mitsuba 3.9.1 does not disperse its named `bk7` spectrum).
+* Limits: grey emission, constant environment. See `docs/reports/M3.md`.
+
 ## M2 — Production foundation, first slice (partial, 2026-12-01)
 
 * Next-event estimation to area emitters, MIS with the power heuristic against
